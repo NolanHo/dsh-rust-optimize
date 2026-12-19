@@ -1,6 +1,5 @@
-import type { UserConfig } from "tsdown";
-
-const config: UserConfig = {
+/** @type {import("tsdown").UserConfig} */
+const config = {
   entry: {
     index: "src/index.ts",
     native: "src/native.ts",
