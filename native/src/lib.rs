@@ -35,7 +35,8 @@ pub use search::{
     NativeSearchSessionsInput, NativeSessionSearchEngine, NativeSqlParam, NativeTargetObservation,
 };
 pub use session_index::{
-    NativeCorpusDiff, NativeIndexRowWithIdentity, NativeIndexUpsert, NativeSessionIndexStore,
+    NativeCorpusDiff, NativeFrameMeta, NativeIndexRowWithIdentity, NativeIndexUpsert,
+    NativeSessionIndexStore,
 };
 pub use window::{read_window_frames_async, WindowReadOptions, WindowReadResult};
 
@@ -53,7 +54,7 @@ const MAX_OVERRIDE_POOL_THREADS: usize = 16;
 /// native call. Bump whenever any N-API input/output struct or method changes
 /// so stale `.node` binaries fall back cleanly to the pure-TS implementation.
 pub const NATIVE_CONTRACT_SIGNATURE: &str =
-    "dsh-rust-optimize-native:v2:corpus|frames|window|cold-cache|search|projcache|session-index|trim";
+    "dsh-rust-optimize-native:v3:corpus|frames|window|cold-cache|search|projcache|session-index|frame-store|trim";
 
 /// Return the compiled addon's N-API contract signature.
 #[napi]
@@ -163,6 +164,7 @@ pub struct CorpusEntry {
 }
 
 #[napi(object)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FrameSpanRow {
     pub start: f64,
     pub end: f64,
@@ -445,7 +447,9 @@ pub async fn scan_zstd_frame_spans_async(
     let expected_i64 = expected_first_seq.map(|v| v as i64);
     let owned: Vec<u8> = bytes.as_ref().to_vec();
     napi::tokio::task::spawn_blocking(move || {
-        pool.install(|| scan_zstd_frame_spans_sync(&owned, base_offset, skip_first_frame, expected_i64))
+        pool.install(|| {
+            scan_zstd_frame_spans_sync(&owned, base_offset, skip_first_frame, expected_i64)
+        })
     })
     .await
     .map_err(|e| napi::Error::from_reason(format!("scan_zstd_frame_spans_async join error: {e}")))

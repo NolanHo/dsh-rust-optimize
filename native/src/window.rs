@@ -463,7 +463,11 @@ fn build_chronological_json_array(kept_reversed: &[Vec<u8>]) -> Option<String> {
     Some(out)
 }
 
-fn decode_one_range(bytes: &[u8], start: usize, end: usize) -> Option<(Vec<u8>, Vec<ParsedLineMeta>)> {
+fn decode_one_range(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+) -> Option<(Vec<u8>, Vec<ParsedLineMeta>)> {
     if start >= end || end > bytes.len() {
         return None;
     }

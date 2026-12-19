@@ -429,7 +429,11 @@ fn extract_event_text(event_type: &str, data: Option<&JsonValue>) -> String {
 fn is_surface_eligible_type(t: &str) -> bool {
     matches!(
         t,
-        "system/message" | "developer/message" | "user/message" | "assistant/message" | "tool/result"
+        "system/message"
+            | "developer/message"
+            | "user/message"
+            | "assistant/message"
+            | "tool/result"
     )
 }
 
@@ -653,7 +657,8 @@ fn extract_jsonl_session(target: &NativeJsonlIndexTarget) -> Option<PreparedPers
                             .and_then(JsonValue::as_array)
                         {
                             for block in blocks {
-                                if block.get("type").and_then(JsonValue::as_str) == Some("tool-call")
+                                if block.get("type").and_then(JsonValue::as_str)
+                                    == Some("tool-call")
                                 {
                                     if let Some(id) = block.get("id").and_then(JsonValue::as_str) {
                                         if let Some(existing) =
@@ -1055,7 +1060,10 @@ fn push_user_params(params_out: &mut Vec<SqlValue>, user_params: &[NativeSqlPara
     }
 }
 
-fn read_search_row(row: &rusqlite::Row<'_>, snippet_chars: usize) -> rusqlite::Result<NativeSearchRow> {
+fn read_search_row(
+    row: &rusqlite::Row<'_>,
+    snippet_chars: usize,
+) -> rusqlite::Result<NativeSearchRow> {
     let marked_text: String = row.get("marked_text")?;
     let snippet = make_snippet(&marked_text, snippet_chars);
     Ok(NativeSearchRow {
@@ -1086,7 +1094,10 @@ fn insert_persisted_session(
     generation: i64,
     docs: &[PreparedDoc],
 ) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM persisted_docs WHERE session_id = ?", [&header.id])?;
+    conn.execute(
+        "DELETE FROM persisted_docs WHERE session_id = ?",
+        [&header.id],
+    )?;
     conn.execute("DELETE FROM persisted_sessions WHERE id = ?", [&header.id])?;
     let seed_length: Option<i64> = if header.is_seeded {
         Some(header.inherited_event_count as i64)
@@ -1137,7 +1148,10 @@ fn insert_persisted_js_session(
     generation: i64,
 ) -> rusqlite::Result<()> {
     let header = &upsert.header;
-    conn.execute("DELETE FROM persisted_docs WHERE session_id = ?", [&header.id])?;
+    conn.execute(
+        "DELETE FROM persisted_docs WHERE session_id = ?",
+        [&header.id],
+    )?;
     conn.execute("DELETE FROM persisted_sessions WHERE id = ?", [&header.id])?;
     let seed_length: Option<i64> = if header.is_seeded {
         Some(header.inherited_event_count as i64)
@@ -1186,7 +1200,10 @@ fn insert_persisted_js_session(
 
 fn insert_live_session(conn: &Connection, upsert: &NativeLiveUpsert) -> rusqlite::Result<()> {
     let header = &upsert.header;
-    conn.execute("DELETE FROM temp.live_docs WHERE session_id = ?", [&header.id])?;
+    conn.execute(
+        "DELETE FROM temp.live_docs WHERE session_id = ?",
+        [&header.id],
+    )?;
     conn.execute("DELETE FROM temp.live_sessions WHERE id = ?", [&header.id])?;
     let seed_length: Option<i64> = if header.is_seeded {
         Some(header.inherited_event_count as i64)
@@ -1298,7 +1315,9 @@ impl NativeSessionSearchEngine {
                 .lock()
                 .map_err(|_| napi::Error::from_reason("search engine lock poisoned"))?;
             let Some(ref conn) = guard.conn else {
-                return Err(napi::Error::from_reason("session-search SQLite index is closed"));
+                return Err(napi::Error::from_reason(
+                    "session-search SQLite index is closed",
+                ));
             };
 
             let mut p_stmt = conn
@@ -1398,7 +1417,9 @@ impl NativeSessionSearchEngine {
             })
         })
         .await
-        .map_err(|e| napi::Error::from_reason(format!("extract_jsonl_batch_async join error: {e}")))?
+        .map_err(|e| {
+            napi::Error::from_reason(format!("extract_jsonl_batch_async join error: {e}"))
+        })?
     }
 
     /// Discard a staged extraction batch (e.g. when the persistence stability check retried).
@@ -1429,7 +1450,9 @@ impl NativeSessionSearchEngine {
                 .and_then(|id| guard.staged_batches.remove(&id))
                 .unwrap_or_default();
             let Some(ref conn) = guard.conn else {
-                return Err(napi::Error::from_reason("session-search SQLite index is closed"));
+                return Err(napi::Error::from_reason(
+                    "session-search SQLite index is closed",
+                ));
             };
 
             let tx_res: rusqlite::Result<()> = (|| {
@@ -1490,7 +1513,9 @@ impl NativeSessionSearchEngine {
                 .lock()
                 .map_err(|_| napi::Error::from_reason("search engine lock poisoned"))?;
             let Some(ref conn) = guard.conn else {
-                return Err(napi::Error::from_reason("session-search SQLite index is closed"));
+                return Err(napi::Error::from_reason(
+                    "session-search SQLite index is closed",
+                ));
             };
 
             let where_clause = if input.where_sql.is_empty() {
@@ -1554,7 +1579,9 @@ impl NativeSessionSearchEngine {
                 .lock()
                 .map_err(|_| napi::Error::from_reason("search engine lock poisoned"))?;
             let Some(ref conn) = guard.conn else {
-                return Err(napi::Error::from_reason("session-search SQLite index is closed"));
+                return Err(napi::Error::from_reason(
+                    "session-search SQLite index is closed",
+                ));
             };
 
             let where_clause = if input.where_sql.is_empty() {
@@ -1756,10 +1783,7 @@ mod tests {
         let res = insert_persisted_session(&conn, &header, "rev-1", 1, &docs);
         assert!(res.is_ok());
 
-        let sql = format!(
-            "{} SELECT * FROM matched",
-            selected_documents_sql()
-        );
+        let sql = format!("{} SELECT * FROM matched", selected_documents_sql());
         let mut p = Vec::new();
         push_selected_params(&mut p, "quantum", true);
         let mut stmt = conn.prepare(&sql).unwrap_or_else(|e| panic!("{e}"));

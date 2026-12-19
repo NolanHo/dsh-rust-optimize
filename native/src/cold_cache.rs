@@ -103,12 +103,12 @@ pub async fn read_zstd_jsonl_array_async(path: String) -> napi::Result<Option<Js
     let pool = pool()?;
     napi::tokio::task::spawn_blocking(move || {
         pool.install(|| {
-            read_jsonl_file_to_header_and_events(Path::new(&path)).map(|(header_json, events_json)| {
-                JsonlArrayResult {
+            read_jsonl_file_to_header_and_events(Path::new(&path)).map(
+                |(header_json, events_json)| JsonlArrayResult {
                     header_json,
                     events_json,
-                }
-            })
+                },
+            )
         })
     })
     .await
@@ -323,8 +323,9 @@ impl NativeColdCache {
             if decompress_frame_into(&compressed, &mut plain).is_none() {
                 return Ok(None);
             }
-            let text = String::from_utf8(plain)
-                .map_err(|e| napi::Error::from_reason(format!("invalid utf8 in cold cache: {e}")))?;
+            let text = String::from_utf8(plain).map_err(|e| {
+                napi::Error::from_reason(format!("invalid utf8 in cold cache: {e}"))
+            })?;
             Ok(Some(text))
         })
         .await

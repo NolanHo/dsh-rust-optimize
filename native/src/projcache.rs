@@ -439,7 +439,10 @@ impl ProjCacheCore {
         })
     }
 
-    fn get_record(&self, session_id: String) -> std::result::Result<Option<NativeProjCacheRecord>, String> {
+    fn get_record(
+        &self,
+        session_id: String,
+    ) -> std::result::Result<Option<NativeProjCacheRecord>, String> {
         if !is_safe_session_id(&session_id) {
             return Ok(None);
         }
@@ -687,7 +690,10 @@ impl NativeProjCacheStore {
     /// Synchronously look up one session's projection checkpoint record by
     /// checking off-heap LRU -> SQLite -> lazy disk read of `<sessions_dir>/<id>.json`.
     #[napi]
-    pub fn get_record_sync(&self, session_id: String) -> napi::Result<Option<NativeProjCacheRecord>> {
+    pub fn get_record_sync(
+        &self,
+        session_id: String,
+    ) -> napi::Result<Option<NativeProjCacheRecord>> {
         self.core
             .get_record(session_id)
             .map_err(napi::Error::from_reason)

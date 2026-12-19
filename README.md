@@ -1,6 +1,6 @@
 # dsh-rust-optimize
 
-High-performance **Rust N-API v3** acceleration engine and drop-in **lazy projection cache** plugin for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness).
+High-performance **Rust N-API v3** acceleration engine and drop-in **session optimization plugins** (`projcache`, `persistence`, `query`, `history`) for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness).
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
@@ -10,23 +10,35 @@ On large DeepSeek Harness deployments (10,000+ persisted sessions and multi-mega
 
 - **Eager `loadAll()` of `session_projcache`**: Reading every JSON checkpoint file into a V8 `Map` at startup scales linearly with corpus size (`O(N)` boot latency and V8 heap).
 - **Main-thread filesystem walks & Zstd decompression**: Scanning thousands of session directories and decoding multi-frame `.jsonl.zstd` logs on the Node.js event loop blocks live interactions.
-- **Unbounded V8 cold-session caching & JS search indexing**: Keeping parsed session logs in V8 heap increases GC pause time.
+- **Unbounded V8 cold-session caching, listing maps & JS search indexing**: Keeping parsed session logs and 10k+ listing records in V8 heap increases RSS and GC pause time.
+- **Whole-log decodes on cold session open**: Opening a large cold session without windowed reverse frame reads or cold metadata RPC fast paths stalls the UI.
 
-`dsh-rust-optimize` moves these heavy paths into a compiled Rust N-API v3 crate (`dsh-rust-optimize-native`) with bounded Tokio/Rayon thread pools, off-heap Zstandard storage, bundled SQLite FTS5, and a contract-signature-verified loader that falls back cleanly to pure Node.js whenever the native binary is absent or disabled.
+`dsh-rust-optimize` (v0.3.0) moves these heavy paths into a compiled Rust N-API v3 crate (`dsh-rust-optimize-native`) paired with four drop-in Cordis plugins, bounded Tokio/Rayon thread pools, off-heap Zstandard storage, bundled SQLite FTS5, and a contract-signature-verified loader that falls back cleanly to pure Node.js whenever the native binary is absent or disabled.
 
 ---
 
-## Features
+## Cordis Plugin Exports & Native Capabilities
 
-| Module | Export | What it accelerates |
+### 4 Drop-In Cordis Plugins
+
+| Export | Service / Role | What it accelerates |
 | --- | --- | --- |
-| **Lazy Projection Cache** | `dsh-rust-optimize/projcache`<br>`NativeProjCacheStore` | Drop-in Cordis `sessionProjectionCache` service backed by on-demand Zstd-compressed SQLite + bounded off-heap Rust LRU + tiny bounded V8 hot LRU. 100% compatible with upstream `<storageRoot>/session_projcache/sessions/<id>.json` (`v3`..`v7`) per-record files. |
-| **SQLite Session Index Store** | `createNativeSessionIndexStore`<br>`NativeSessionIndexStore` | Off-event-loop SQLite store (`session-index.next.sqlite` compatible) with parallel corpus diffing, single-string filtered catalog JSON queries, and atomic delta/full updates—eliminating resident V8 `Map`s across 10k+ sessions. |
+| `dsh-rust-optimize/projcache` | `sessionProjectionCache` | Lazy Zstd-compressed SQLite + bounded off-heap Rust LRU + tiny V8 hot LRU projection cache. 100% compatible with upstream `<storageRoot>/session_projcache/sessions/<id>.json` (`v3`..`v7`) per-record files. |
+| `dsh-rust-optimize/persistence` | `sessionPersistence` | Incremental SQLite-backed JSONL persistence wrapper (`session-index.next.sqlite`). Offloads corpus walks, diffing, and catalog filtering to Rust `NativeSessionIndexStore`, eliminating resident 10k-row V8 `Map` copies. |
+| `dsh-rust-optimize/query` | `sessionQuery` | Row-filtering session query engine with off-event-loop Rust SQLite FTS5 (`unicode61`) search, parallel JSONL/Zstd text extraction, and bounded off-heap Zstd `NativeColdCache`. |
+| `dsh-rust-optimize/history` | `sessionController` / cold RPCs | Windowed reverse history reads (`FrameIndex` + `nativeReadWindowFrames`), shared ref-counted `NativeSessionIndexStore` Zstd frame-span persistence, optional `session/list` projection pruning, and cold metadata RPC fast paths (`skills/list`, `commands/list`, `goals/get`, `mnemon/*`, `forgePanel/follow`). |
+
+### Low-Level Native Acceleration (`dsh-rust-optimize/native`)
+
+| Capability | Export | Description |
+| --- | --- | --- |
+| **SQLite Session Index & Frame Store** | `createNativeSessionIndexStore`<br>`NativeSessionIndexStore` | Off-event-loop SQLite store (`session-index.next.sqlite` compatible) hosting `rows`, `files`, `frames`, and `frame_meta` tables on a single ref-counted handle shared between `persistence` and `history` (`FrameIndex`). |
 | **Corpus Scanner** | `nativeScanCorpus` | Parallel directory walk across workspace/session trees on an adaptive Rayon pool (`(cpus / 2).clamp(1, 4)` by default; overridable via `DSH_RUST_OPTIMIZE_THREADS` in `1..=16`). |
 | **Zstd Frame Scanner & Decoder** | `nativeScanZstdFrameSpans`<br>`nativeDecodeZstdFrames`<br>`nativeReadZstdJsonlArray` | Parallel Zstandard multi-frame byte-range indexing, sequence-bound validation, and batch decompression off the event loop. |
 | **Reverse History Window Reader** | `nativeReadWindowFrames` | Streaming reverse Zstd frame decoder with exact `ReversePageTracker` stopping rules and single-string chronological JSON output. |
 | **Off-Heap Cold Cache** | `createNativeColdCache` | Byte-budgeted off-heap Zstandard-compressed LRU cache keyed by `(sessionId, revision)`, invisible to V8 GC. |
 | **SQLite FTS5 Search Engine** | `createNativeSessionSearchEngine` | Off-event-loop bundled `rusqlite` FTS5 (`unicode61`) search and parallel JSONL/Zstd document extraction matching upstream DSH schema v8. |
+| **Lazy Projection Cache Store** | `createNativeProjCacheStore` | Native Zstd-compressed SQLite + bounded off-heap LRU store with optional atomic JSON file mirroring. |
 | **Linux glibc Allocator Trim** | `nativeTrimAllocator` | Safe `malloc_trim(0)` wrapper on Linux glibc (`target_os = "linux"`, `target_env = "gnu"`) that releases unused top-of-heap memory back to the OS; returns `false` on all other platforms or when native is disabled. |
 
 ---
@@ -34,27 +46,28 @@ On large DeepSeek Harness deployments (10,000+ persisted sessions and multi-mega
 ## Architecture
 
 ```
-                         ┌─────────────────────────────────────┐
-                         │  DSH Host Process (Node.js / V8)    │
-                         │                                     │
-  dsh-rust-optimize ────▶│  src/projcache.ts                   │
-  (cordis.patch.yml)     │    └─ Tiny bounded V8 hot LRU (64)  │
-                         │  src/native.ts                      │
-                         │    └─ Contract-verified N-API load  │
-                         └──────────────┬──────────────────────┘
-                                        │ N-API v3 (fallback → pure Node.js)
-                         ┌──────────────▼──────────────────────┐
-                         │  dsh-rust-optimize-native (.node)   │
-                         │  • Tokio runtime (1..2w, 2..4 blk)  │
-                         │  • Rayon pool (1..4 default, env)   │
-                         │  • Off-heap Zstd LRU (32 MiB cap)   │
-                         │  • Bundled SQLite (WAL + FTS5)      │
-                         └──────────────┬──────────────────────┘
-                                        │ 100% compatible atomic JSON mirror
-                         ┌──────────────▼──────────────────────┐
-                         │  <storageRoot>/session_projcache/   │
-                         │    sessions/<sessionId>.json (v3-7) │
-                         └─────────────────────────────────────┘
+                         ┌──────────────────────────────────────────────┐
+                         │  DSH Host Process (Node.js / V8)             │
+                         │                                              │
+  dsh-rust-optimize ────▶│  • /projcache    (lazy projection cache)     │
+                         │  • /persistence  (incremental listing index) │
+                         │  • /query        (FTS5 + cold cache query)   │
+                         │  • /history      (windowed reads + fast RPC) │
+                         │  • /native       (contract-verified bridge)  │
+                         └──────────────────────┬───────────────────────┘
+                                                │ N-API v3 (fallback → pure Node.js)
+                         ┌──────────────────────▼───────────────────────┐
+                         │  dsh-rust-optimize-native (.node)            │
+                         │  • Tokio runtime (1..2w, 2..4 blk)           │
+                         │  • Rayon pool (1..4 default, env override)   │
+                         │  • Off-heap Zstd LRU caches                  │
+                         │  • Bundled SQLite (WAL + FTS5 + frame-store) │
+                         └──────────────────────┬───────────────────────┘
+                                                │ 100% upstream-compatible storage
+                         ┌──────────────────────▼───────────────────────┐
+                         │  JSONL/Zstd logs, session-index.next.sqlite, │
+                         │  session_projcache/sessions/<id>.json (v3-7) │
+                         └──────────────────────────────────────────────┘
 ```
 
 ### Adaptive Thread Pool Sizing
@@ -67,13 +80,13 @@ Thread pools scale conservatively so consumer laptops stay responsive while high
 
 ### Contract-Signature Fallback Safety
 
-Before dispatching any native call, `src/native.ts` verifies that the loaded `.node` addon exposes every required symbol and returns the exact expected contract signature:
+Before dispatching any native call, `src/native.ts` verifies that the loaded `.node` addon exposes every required symbol and returns the exact expected v3 contract signature:
 
 ```text
-dsh-rust-optimize-native:v2:corpus|frames|window|cold-cache|search|projcache|session-index|trim
+dsh-rust-optimize-native:v3:corpus|frames|window|cold-cache|search|projcache|session-index|frame-store|trim
 ```
 
-If a `.node` binary is missing, stale, or mismatched—or if either `DSH_RUST_OPTIMIZE_DISABLE_NATIVE=1` or `DSH_SESSION_OPTIMIZE_DISABLE_NATIVE=1` is set—the loader rejects it cleanly and falls back to pure Node.js (lazy per-record reads, never calling `loadAll()`).
+If a `.node` binary is missing, stale, or mismatched—or if either `DSH_RUST_OPTIMIZE_DISABLE_NATIVE=1` or `DSH_SESSION_OPTIMIZE_DISABLE_NATIVE=1` is set—the loader rejects it cleanly and every plugin falls back to pure Node.js (`node:sqlite` + lazy per-record reads, never calling `loadAll()`).
 
 Addon resolution order:
 1. `DSH_RUST_OPTIMIZE_NATIVE_PATH` (explicit file override, when set)
@@ -104,13 +117,13 @@ On `postinstall` (or via `pnpm run fetch:native`), [`scripts/fetch-prebuilt.mjs`
 ```bash
 pnpm install
 pnpm run build:native   # builds native/dsh_rust_optimize_native.node (Linux/macOS/Windows)
-pnpm run build          # compiles TypeScript -> lib/
+pnpm run build          # emits declarations (tsc) + bundles ESM entrypoints (tsdown) -> lib/
 pnpm test               # runs Vitest suite (native + fallback parity)
 ```
 
-### Use as a DSH Plugin
+### Use as DSH Plugins
 
-`dsh-rust-optimize` ships a DSH bundle patch ([`cordis.patch.yml`](./cordis.patch.yml)) that swaps the stock `session-projection-cache` row to `dsh-rust-optimize/projcache` out of the box:
+`dsh-rust-optimize` ships a default DSH bundle patch ([`cordis.patch.yml`](./cordis.patch.yml)) that swaps the stock `session-projection-cache` row to `dsh-rust-optimize/projcache`, and also exports `./persistence`, `./query`, and `./history` for full-stack Cordis profiles:
 
 ```yaml
 - id: session-projection-cache

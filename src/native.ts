@@ -305,6 +305,14 @@ export interface NativeIndexUpsert {
   readonly mtime: number;
 }
 
+export interface NativeFrameMeta {
+  readonly generation: number;
+  readonly size: number;
+  readonly mtime: number;
+  readonly firstSeq: number;
+  readonly lastSeq: number;
+}
+
 export interface NativeSessionIndexStoreHandle {
   getRowAndIdentitySync(sessionId: string): NativeIndexRowWithIdentity | null;
   cachedRowCountSync(): number;
@@ -321,6 +329,25 @@ export interface NativeSessionIndexStoreHandle {
   ): void;
   applyDeltaSync(upserts: readonly NativeIndexUpsert[], removed: readonly string[]): void;
   replaceAllSync(entries: readonly NativeIndexUpsert[]): void;
+  getFrameMetaSync(sessionId: string): NativeFrameMeta | null;
+  getFrameSpansSync(sessionId: string, generation: number): NativeFrameSpanRow[];
+  appendFrameSpansSync(
+    sessionId: string,
+    generation: number,
+    size: number,
+    mtime: number,
+    lastSeq: number,
+    added: readonly NativeFrameSpanRow[],
+  ): void;
+  replaceFrameSpansSync(
+    sessionId: string,
+    generation: number,
+    size: number,
+    mtime: number,
+    firstSeq: number,
+    lastSeq: number,
+    rows: readonly NativeFrameSpanRow[],
+  ): void;
   close(): void;
 }
 
@@ -330,7 +357,7 @@ export interface NativeSessionIndexStoreHandle {
  * binary before any native call and fall back cleanly to the pure-JS path.
  */
 export const EXPECTED_NATIVE_CONTRACT_SIGNATURE =
-  "dsh-rust-optimize-native:v2:corpus|frames|window|cold-cache|search|projcache|session-index|trim";
+  "dsh-rust-optimize-native:v3:corpus|frames|window|cold-cache|search|projcache|session-index|frame-store|trim";
 
 interface NativeBinding {
   nativeContractSignature(): string;

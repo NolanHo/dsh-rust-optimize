@@ -16,10 +16,20 @@ use napi_derive::napi;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::IgnoredAny;
 
-use crate::{pool, scan_corpus_sync, CorpusEntry};
+use crate::{pool, scan_corpus_sync, CorpusEntry, FrameSpanRow};
 
 /// Sentinel `size` persisted in `files` for an unreadable/unsupported artifact at this `mtime`.
 pub const SKIPPED_ARTIFACT_SIZE: i64 = -1;
+
+#[napi(object)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeFrameMeta {
+    pub generation: f64,
+    pub size: f64,
+    pub mtime: f64,
+    pub first_seq: f64,
+    pub last_seq: f64,
+}
 
 #[napi(object)]
 #[derive(Debug, Clone, PartialEq)]
@@ -77,7 +87,24 @@ fn open_session_index_db(index_path: &str) -> std::result::Result<Connection, St
            mtime REAL NOT NULL
          ) STRICT;
          CREATE INDEX IF NOT EXISTS rows_origin
-           ON rows(json_extract(record_json, '$.header.origin'));",
+           ON rows(json_extract(record_json, '$.header.origin'));
+         CREATE TABLE IF NOT EXISTS frames (
+           session_id TEXT NOT NULL,
+           generation INTEGER NOT NULL,
+           start INTEGER NOT NULL,
+           end INTEGER NOT NULL,
+           first_seq INTEGER NOT NULL,
+           last_seq INTEGER NOT NULL,
+           PRIMARY KEY (session_id, generation, start)
+         ) STRICT;
+         CREATE TABLE IF NOT EXISTS frame_meta (
+           session_id TEXT PRIMARY KEY,
+           generation INTEGER NOT NULL,
+           size INTEGER NOT NULL,
+           mtime REAL NOT NULL,
+           first_seq INTEGER NOT NULL,
+           last_seq INTEGER NOT NULL
+         ) STRICT;",
     )
     .map_err(|e| e.to_string())?;
     Ok(conn)
@@ -90,6 +117,26 @@ fn validate_finite_identity(size: f64, mtime: f64) -> std::result::Result<(i64, 
         ));
     }
     Ok((size as i64, mtime))
+}
+
+#[inline]
+fn validate_finite_i64(value: f64, label: &str) -> std::result::Result<i64, String> {
+    if !value.is_finite() {
+        return Err(format!("frame store {label} must be a finite number"));
+    }
+    Ok(value as i64)
+}
+
+#[inline]
+fn validate_frame_span_row(
+    row: &FrameSpanRow,
+) -> std::result::Result<(i64, i64, i64, i64), String> {
+    Ok((
+        validate_finite_i64(row.start, "start")?,
+        validate_finite_i64(row.end, "end")?,
+        validate_finite_i64(row.first_seq, "first_seq")?,
+        validate_finite_i64(row.last_seq, "last_seq")?,
+    ))
 }
 
 #[inline]
@@ -534,6 +581,225 @@ impl SessionIndexCore {
         Ok(())
     }
 
+    fn get_frame_meta(
+        &self,
+        session_id: String,
+    ) -> std::result::Result<Option<NativeFrameMeta>, String> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| String::from("session index lock poisoned"))?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| String::from("session index store is closed"))?;
+
+        conn.query_row(
+            "SELECT generation, size, mtime, first_seq, last_seq FROM frame_meta WHERE session_id = ?1",
+            [&session_id],
+            |r| {
+                let generation: i64 = r.get(0)?;
+                let size: i64 = r.get(1)?;
+                let mtime: f64 = r.get(2)?;
+                let first_seq: i64 = r.get(3)?;
+                let last_seq: i64 = r.get(4)?;
+                Ok(NativeFrameMeta {
+                    generation: generation as f64,
+                    size: size as f64,
+                    mtime,
+                    first_seq: first_seq as f64,
+                    last_seq: last_seq as f64,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("frame meta lookup failed: {e}"))
+    }
+
+    fn get_frame_spans(
+        &self,
+        session_id: String,
+        generation: f64,
+    ) -> std::result::Result<Vec<FrameSpanRow>, String> {
+        let gen = validate_finite_i64(generation, "generation")?;
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| String::from("session index lock poisoned"))?;
+        let conn = guard
+            .as_ref()
+            .ok_or_else(|| String::from("session index store is closed"))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT start, end, first_seq, last_seq FROM frames WHERE session_id = ?1 AND generation = ?2 ORDER BY start",
+            )
+            .map_err(|e| format!("frame spans prepare failed: {e}"))?;
+        let mut rows = stmt
+            .query(params![session_id, gen])
+            .map_err(|e| format!("frame spans query failed: {e}"))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| format!("frame spans iterate failed: {e}"))?
+        {
+            let start: i64 = row
+                .get(0)
+                .map_err(|e| format!("frame spans read start failed: {e}"))?;
+            let end: i64 = row
+                .get(1)
+                .map_err(|e| format!("frame spans read end failed: {e}"))?;
+            let first_seq: i64 = row
+                .get(2)
+                .map_err(|e| format!("frame spans read first_seq failed: {e}"))?;
+            let last_seq: i64 = row
+                .get(3)
+                .map_err(|e| format!("frame spans read last_seq failed: {e}"))?;
+            out.push(FrameSpanRow {
+                start: start as f64,
+                end: end as f64,
+                first_seq: first_seq as f64,
+                last_seq: last_seq as f64,
+            });
+        }
+        Ok(out)
+    }
+
+    fn append_frame_spans(
+        &self,
+        session_id: String,
+        generation: f64,
+        size: f64,
+        mtime: f64,
+        last_seq: f64,
+        added: Vec<FrameSpanRow>,
+    ) -> std::result::Result<(), String> {
+        let gen = validate_finite_i64(generation, "generation")?;
+        let (sz, mt) = validate_finite_identity(size, mtime)?;
+        let last = validate_finite_i64(last_seq, "last_seq")?;
+
+        let mut validated = Vec::with_capacity(added.len());
+        for row in &added {
+            validated.push(validate_frame_span_row(row)?);
+        }
+
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| String::from("session index lock poisoned"))?;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| String::from("session index store is closed"))?;
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("frame spans begin append transaction failed: {e}"))?;
+
+        if !validated.is_empty() {
+            let mut insert = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO frames (session_id, generation, start, end, first_seq, last_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| format!("frame spans prepare insert failed: {e}"))?;
+            for (start, end, first_seq, row_last_seq) in validated {
+                insert
+                    .execute(params![
+                        session_id,
+                        gen,
+                        start,
+                        end,
+                        first_seq,
+                        row_last_seq
+                    ])
+                    .map_err(|e| format!("frame spans insert failed: {e}"))?;
+            }
+        }
+
+        tx.execute(
+            "UPDATE frame_meta SET size = ?1, mtime = ?2, last_seq = ?3 WHERE session_id = ?4 AND generation = ?5",
+            params![sz, mt, last, session_id, gen],
+        )
+        .map_err(|e| format!("frame meta update failed: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("frame spans commit append failed: {e}"))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_frame_spans(
+        &self,
+        session_id: String,
+        generation: f64,
+        size: f64,
+        mtime: f64,
+        first_seq: f64,
+        last_seq: f64,
+        rows: Vec<FrameSpanRow>,
+    ) -> std::result::Result<(), String> {
+        let gen = validate_finite_i64(generation, "generation")?;
+        let (sz, mt) = validate_finite_identity(size, mtime)?;
+        let first = validate_finite_i64(first_seq, "first_seq")?;
+        let last = validate_finite_i64(last_seq, "last_seq")?;
+
+        let mut validated = Vec::with_capacity(rows.len());
+        for row in &rows {
+            validated.push(validate_frame_span_row(row)?);
+        }
+
+        let mut guard = self
+            .conn
+            .lock()
+            .map_err(|_| String::from("session index lock poisoned"))?;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| String::from("session index store is closed"))?;
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("frame spans begin replace transaction failed: {e}"))?;
+
+        tx.execute(
+            "DELETE FROM frames WHERE session_id = ?1 AND generation = ?2",
+            params![session_id, gen],
+        )
+        .map_err(|e| format!("frame spans delete old frames failed: {e}"))?;
+        tx.execute(
+            "DELETE FROM frame_meta WHERE session_id = ?1",
+            [&session_id],
+        )
+        .map_err(|e| format!("frame spans delete old meta failed: {e}"))?;
+
+        if !validated.is_empty() {
+            let mut insert = tx
+                .prepare(
+                    "INSERT INTO frames (session_id, generation, start, end, first_seq, last_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )
+                .map_err(|e| format!("frame spans prepare insert failed: {e}"))?;
+            for (start, end, row_first_seq, row_last_seq) in validated {
+                insert
+                    .execute(params![
+                        session_id,
+                        gen,
+                        start,
+                        end,
+                        row_first_seq,
+                        row_last_seq
+                    ])
+                    .map_err(|e| format!("frame spans insert failed: {e}"))?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO frame_meta (session_id, generation, size, mtime, first_seq, last_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session_id, gen, sz, mt, first, last],
+        )
+        .map_err(|e| format!("frame meta insert failed: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("frame spans commit replace failed: {e}"))?;
+        Ok(())
+    }
+
     fn close(&self) -> std::result::Result<(), String> {
         let mut guard = self
             .conn
@@ -665,6 +931,62 @@ impl NativeSessionIndexStore {
     pub fn replace_all_sync(&self, entries: Vec<NativeIndexUpsert>) -> napi::Result<()> {
         self.core
             .replace_all(entries)
+            .map_err(napi::Error::from_reason)
+    }
+
+    /// Look up one session's persisted Zstd frame metadata from `frame_meta`.
+    #[napi]
+    pub fn get_frame_meta_sync(&self, session_id: String) -> napi::Result<Option<NativeFrameMeta>> {
+        self.core
+            .get_frame_meta(session_id)
+            .map_err(napi::Error::from_reason)
+    }
+
+    /// Read all persisted Zstd frame spans for `(session_id, generation)` ordered by `start`.
+    #[napi]
+    pub fn get_frame_spans_sync(
+        &self,
+        session_id: String,
+        generation: f64,
+    ) -> napi::Result<Vec<FrameSpanRow>> {
+        self.core
+            .get_frame_spans(session_id, generation)
+            .map_err(napi::Error::from_reason)
+    }
+
+    /// Atomically append newly indexed Zstd frame spans and update `frame_meta`.
+    #[napi]
+    pub fn append_frame_spans_sync(
+        &self,
+        session_id: String,
+        generation: f64,
+        size: f64,
+        mtime: f64,
+        last_seq: f64,
+        added: Vec<FrameSpanRow>,
+    ) -> napi::Result<()> {
+        self.core
+            .append_frame_spans(session_id, generation, size, mtime, last_seq, added)
+            .map_err(napi::Error::from_reason)
+    }
+
+    /// Atomically replace all persisted Zstd frame spans and `frame_meta` for one session.
+    #[napi]
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace_frame_spans_sync(
+        &self,
+        session_id: String,
+        generation: f64,
+        size: f64,
+        mtime: f64,
+        first_seq: f64,
+        last_seq: f64,
+        rows: Vec<FrameSpanRow>,
+    ) -> napi::Result<()> {
+        self.core
+            .replace_frame_spans(
+                session_id, generation, size, mtime, first_seq, last_seq, rows,
+            )
             .map_err(napi::Error::from_reason)
     }
 
@@ -977,5 +1299,194 @@ mod tests {
         }
         store2.close().unwrap_or_else(|e| panic!("{e}"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn frame_store_replace_get_append_and_rollback() {
+        let store =
+            SessionIndexCore::open(":memory:".into()).unwrap_or_else(|e| panic!("open: {e}"));
+
+        // Absent session
+        assert!(store
+            .get_frame_meta("s-frame".into())
+            .unwrap_or_else(|e| panic!("{e}"))
+            .is_none());
+        assert!(store
+            .get_frame_spans("s-frame".into(), 4.0)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .is_empty());
+
+        // Replace inserts spans + meta atomically, returned ordered by `start`
+        let initial_rows = vec![
+            FrameSpanRow {
+                start: 200.0,
+                end: 450.0,
+                first_seq: 2.0,
+                last_seq: 3.0,
+            },
+            FrameSpanRow {
+                start: 64.0,
+                end: 200.0,
+                first_seq: 0.0,
+                last_seq: 1.0,
+            },
+        ];
+        store
+            .replace_frame_spans(
+                "s-frame".into(),
+                4.0,
+                450.0,
+                1700000001.5,
+                0.0,
+                3.0,
+                initial_rows,
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let meta1 = store
+            .get_frame_meta("s-frame".into())
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            meta1,
+            Some(NativeFrameMeta {
+                generation: 4.0,
+                size: 450.0,
+                mtime: 1700000001.5,
+                first_seq: 0.0,
+                last_seq: 3.0,
+            })
+        );
+
+        let spans1 = store
+            .get_frame_spans("s-frame".into(), 4.0)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            spans1,
+            vec![
+                FrameSpanRow {
+                    start: 64.0,
+                    end: 200.0,
+                    first_seq: 0.0,
+                    last_seq: 1.0,
+                },
+                FrameSpanRow {
+                    start: 200.0,
+                    end: 450.0,
+                    first_seq: 2.0,
+                    last_seq: 3.0,
+                },
+            ]
+        );
+
+        // Append adds new spans and updates frame_meta atomically
+        store
+            .append_frame_spans(
+                "s-frame".into(),
+                4.0,
+                720.0,
+                1700000002.25,
+                5.0,
+                vec![FrameSpanRow {
+                    start: 450.0,
+                    end: 720.0,
+                    first_seq: 4.0,
+                    last_seq: 5.0,
+                }],
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+
+        let meta2 = store
+            .get_frame_meta("s-frame".into())
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            meta2,
+            Some(NativeFrameMeta {
+                generation: 4.0,
+                size: 720.0,
+                mtime: 1700000002.25,
+                first_seq: 0.0,
+                last_seq: 5.0,
+            })
+        );
+        let spans2 = store
+            .get_frame_spans("s-frame".into(), 4.0)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(spans2.len(), 3);
+        assert_eq!(spans2[2].start, 450.0);
+        assert_eq!(spans2[2].last_seq, 5.0);
+
+        // Trigger error on frame_meta update rolls back both frames and frame_meta
+        {
+            let guard = store.conn.lock().unwrap_or_else(|e| panic!("lock: {e}"));
+            let conn = guard.as_ref().unwrap_or_else(|| panic!("conn"));
+            conn.execute_batch(
+                "CREATE TRIGGER block_meta_update BEFORE UPDATE ON frame_meta
+                 BEGIN
+                   SELECT RAISE(ABORT, 'forced frame_meta failure');
+                 END;",
+            )
+            .unwrap_or_else(|e| panic!("trigger: {e}"));
+        }
+        let append_err = store.append_frame_spans(
+            "s-frame".into(),
+            4.0,
+            900.0,
+            1700000003.0,
+            7.0,
+            vec![FrameSpanRow {
+                start: 720.0,
+                end: 900.0,
+                first_seq: 6.0,
+                last_seq: 7.0,
+            }],
+        );
+        assert!(append_err.is_err());
+        assert_eq!(
+            store
+                .get_frame_spans("s-frame".into(), 4.0)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .len(),
+            3
+        );
+        assert_eq!(
+            store
+                .get_frame_meta("s-frame".into())
+                .unwrap_or_else(|e| panic!("{e}")),
+            meta2
+        );
+
+        // Non-finite numbers are rejected
+        assert!(store.get_frame_spans("s-frame".into(), f64::NAN).is_err());
+        assert!(store
+            .replace_frame_spans("s-frame".into(), 4.0, f64::INFINITY, 1.0, 0.0, 1.0, vec![])
+            .is_err());
+
+        // Replace overwrites previous spans for the same generation
+        store
+            .replace_frame_spans(
+                "s-frame".into(),
+                4.0,
+                128.0,
+                1700000004.0,
+                0.0,
+                0.0,
+                vec![FrameSpanRow {
+                    start: 32.0,
+                    end: 128.0,
+                    first_seq: 0.0,
+                    last_seq: 0.0,
+                }],
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(
+            store
+                .get_frame_spans("s-frame".into(), 4.0)
+                .unwrap_or_else(|e| panic!("{e}"))
+                .len(),
+            1
+        );
+
+        store.close().unwrap_or_else(|e| panic!("{e}"));
+        assert!(store.get_frame_meta("s-frame".into()).is_err());
     }
 }

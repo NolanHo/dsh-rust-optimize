@@ -1,13 +1,16 @@
-import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
+import { SessionId } from "@deepseek-ai/dsh-session";
 import { afterEach, describe, expect, it } from "vitest";
+import { FrameIndex, getFrameIndexBackend, hasOpenFrameIndex } from "../src/frames.ts";
 import {
   createNativeSessionIndexStore,
   isNativeLoaded,
   nativeTrimAllocator,
 } from "../src/native.ts";
+import { disposeState, openNativeIndex, stateFor } from "../src/store.ts";
 
 const OUTER_DISABLE_RUST = process.env.DSH_RUST_OPTIMIZE_DISABLE_NATIVE;
 const OUTER_DISABLE_SESSION = process.env.DSH_SESSION_OPTIMIZE_DISABLE_NATIVE;
@@ -279,5 +282,147 @@ describe("NativeSessionIndexStore & nativeTrimAllocator", () => {
     expect(rootOnlyParsed.map((r) => r.header.id).sort()).toEqual(["root-a", "root-b"]);
 
     store.close();
+  });
+
+  it("supports frame-store CRUD (getFrameMetaSync, getFrameSpansSync, replaceFrameSpansSync, appendFrameSpansSync)", async () => {
+    if (!OUTER_NATIVE_AVAILABLE) return;
+
+    const store = createNativeSessionIndexStore(":memory:");
+    expect(store).toBeDefined();
+    if (store === undefined) return;
+
+    expect(store.getFrameMetaSync("s-frame")).toBeNull();
+    expect(store.getFrameSpansSync("s-frame", 4)).toEqual([]);
+
+    store.replaceFrameSpansSync("s-frame", 4, 400, 1700000001.5, 0, 3, [
+      { start: 200, end: 400, firstSeq: 2, lastSeq: 3 },
+      { start: 50, end: 200, firstSeq: 0, lastSeq: 1 },
+    ]);
+
+    expect(store.getFrameMetaSync("s-frame")).toEqual({
+      generation: 4,
+      size: 400,
+      mtime: 1700000001.5,
+      firstSeq: 0,
+      lastSeq: 3,
+    });
+    expect(store.getFrameSpansSync("s-frame", 4)).toEqual([
+      { start: 50, end: 200, firstSeq: 0, lastSeq: 1 },
+      { start: 200, end: 400, firstSeq: 2, lastSeq: 3 },
+    ]);
+
+    store.appendFrameSpansSync("s-frame", 4, 650, 1700000002.25, 5, [
+      { start: 400, end: 650, firstSeq: 4, lastSeq: 5 },
+    ]);
+    expect(store.getFrameMetaSync("s-frame")).toEqual({
+      generation: 4,
+      size: 650,
+      mtime: 1700000002.25,
+      firstSeq: 0,
+      lastSeq: 5,
+    });
+    expect(store.getFrameSpansSync("s-frame", 4)).toHaveLength(3);
+
+    store.close();
+  });
+
+  it("wires FrameIndex to share NativeSessionIndexStore without opening DatabaseSync and falls back cleanly when disabled", async () => {
+    const root = await mkdtemp(join(tmpdir(), "dsh-ropt-frame-share-"));
+    tempDirs.push(root);
+    const indexPath = join(root, "shared-index.sqlite");
+    const logPath = join(root, "session.v4.jsonl.zstd");
+    const id = SessionId("frame-shared-1");
+
+    const header = {
+      type: "session",
+      version: 4,
+      id,
+      createdAt: 1,
+      cwd: "/tmp",
+      isSeeded: false,
+      delegationDepth: 0,
+    };
+    const f0 = zstdCompressSync(`${JSON.stringify(header)}\n`);
+    const f1 = zstdCompressSync(
+      `${JSON.stringify({ type: "turn/start", seq: 0, time: 1, data: { turn: 0 } })}\n` +
+        `${JSON.stringify({ type: "turn/end", seq: 1, time: 2, data: { turn: 0 } })}\n`,
+    );
+    await writeFile(logPath, Buffer.concat([f0, f1]));
+    const info1 = await stat(logPath);
+
+    if (OUTER_NATIVE_AVAILABLE) {
+      // 1. Persistence opens NativeSessionIndexStore, then FrameIndex shares the exact same handle.
+      const storeState = stateFor(indexPath);
+      const persistHandle = openNativeIndex(indexPath, storeState);
+      expect(persistHandle).toBeDefined();
+      const frameIndex = new FrameIndex(indexPath);
+
+      try {
+        await frameIndex.build(id, 4, await readFile(logPath), info1.size, info1.mtimeMs);
+        expect(getFrameIndexBackend(indexPath)).toBe("native");
+        // Verify data was written via the SAME shared native handle
+        expect(persistHandle?.getFrameMetaSync(id)?.lastSeq).toBe(1);
+
+        // Append a second frame and extend through the shared native store
+        const f2 = zstdCompressSync(
+          `${JSON.stringify({ type: "turn/start", seq: 2, time: 3, data: { turn: 1 } })}\n` +
+            `${JSON.stringify({ type: "turn/end", seq: 3, time: 4, data: { turn: 1 } })}\n`,
+        );
+        await appendFile(logPath, f2);
+        const info2 = await stat(logPath);
+
+        const extended = await frameIndex.lookupOrExtend(id, 4, logPath, info2.size, info2.mtimeMs);
+        expect(extended).toHaveLength(2);
+        expect(extended?.[1]?.lastSeq).toBe(3);
+
+        // Disposing persistence first MUST NOT close the native handle still held by FrameIndex!
+        disposeState(indexPath);
+        const stillWorks = frameIndex.lookup(id, 4, info2.size, info2.mtimeMs);
+        expect(stillWorks).toHaveLength(2);
+        // Verify a fresh cache-miss lookup against SQLite still works while FrameIndex holds the ref
+        expect(persistHandle?.getFrameSpansSync(id, 4)).toHaveLength(2);
+      } finally {
+        frameIndex.dispose();
+        disposeState(indexPath);
+      }
+      expect(hasOpenFrameIndex(indexPath)).toBe(false);
+      // After both FrameIndex and persistence dispose, the shared handle is closed
+      expect(() => persistHandle?.cachedRowCountSync()).toThrow(/closed/);
+
+      // 2. Disposing FrameIndex first MUST NOT close the native handle still held by persistence!
+      const indexPath2 = join(root, "shared-index-2.sqlite");
+      const storeState2 = stateFor(indexPath2);
+      const persistHandle2 = openNativeIndex(indexPath2, storeState2);
+      const frameIndex2 = new FrameIndex(indexPath2);
+      try {
+        await frameIndex2.build(id, 4, await readFile(logPath), (await stat(logPath)).size, (await stat(logPath)).mtimeMs);
+        expect(getFrameIndexBackend(indexPath2)).toBe("native");
+        frameIndex2.dispose();
+        expect(hasOpenFrameIndex(indexPath2)).toBe(false);
+        // Persistence handle stays open!
+        expect(persistHandle2?.getFrameMetaSync(id)?.lastSeq).toBe(3);
+      } finally {
+        frameIndex2.dispose();
+        disposeState(indexPath2);
+      }
+      expect(() => persistHandle2?.cachedRowCountSync()).toThrow(/closed/);
+    }
+
+    // 3. With native disabled, FrameIndex falls back cleanly to pure-Node DatabaseSync.
+    process.env.DSH_RUST_OPTIMIZE_DISABLE_NATIVE = "1";
+    delete process.env.DSH_SESSION_OPTIMIZE_DISABLE_NATIVE;
+    const fallbackIndexPath = join(root, "fallback-frames.sqlite");
+    const fallbackBytes = await readFile(logPath);
+    const fallbackInfo = await stat(logPath);
+    const fallbackIdx = new FrameIndex(fallbackIndexPath);
+    try {
+      await fallbackIdx.build(id, 4, fallbackBytes, fallbackInfo.size, fallbackInfo.mtimeMs);
+      expect(getFrameIndexBackend(fallbackIndexPath)).toBe("sqlite");
+      const rows = fallbackIdx.lookup(id, 4, fallbackInfo.size, fallbackInfo.mtimeMs);
+      expect(rows?.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      fallbackIdx.dispose();
+    }
+    expect(hasOpenFrameIndex(fallbackIndexPath)).toBe(false);
   });
 });

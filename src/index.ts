@@ -1,6 +1,6 @@
 /**
- * `dsh-rust-optimize` — Rust N-API v3 acceleration engine and drop-in lazy
- * projection cache for DeepSeek Harness (DSH).
+ * `dsh-rust-optimize` — Rust N-API v3 acceleration engine and drop-in DSH
+ * session optimization plugins (`projcache`, `persistence`, `query`, `history`).
  *
  * @module dsh-rust-optimize
  */
@@ -18,3 +18,35 @@ export {
   type ProjCacheRuntimeStats,
 } from "./projcache.ts";
 export { default } from "./projcache.ts";
+export {
+  default as IndexedJsonlPersistence,
+  Config as PersistenceConfig,
+  type IndexedJsonlPersistenceConfig,
+} from "./persistence.ts";
+export {
+  default as OptimizedSessionQuery,
+  Config as QueryConfig,
+  DEFAULT_COLD_CACHE_MAX_BYTES,
+} from "./query.ts";
+export {
+  DEFAULT_LIST_PROJECTION_KEYS,
+  omitInactiveSubagents,
+  pruneSessionList,
+  type Activation,
+  type Config as HistoryConfig,
+} from "./history.ts";
+export {
+  FrameIndex,
+  getFrameIndexBackend,
+  hasOpenFrameIndex,
+  type FrameRow,
+} from "./frames.ts";
+export {
+  acquireNativeIndex,
+  disposeState,
+  openNativeIndex,
+  releaseNativeIndex,
+  statsFor,
+  type ArtifactIdentity,
+  type Row,
+} from "./store.ts";

@@ -1,6 +1,6 @@
 # dsh-rust-optimize
 
-面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 的高性能 **Rust N-API v3** 加速引擎与即插即用**惰性投影缓存（Lazy Projection Cache）**插件。
+面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 的高性能 **Rust N-API v3** 加速引擎与即插即用**全链路会话优化插件集**（`projcache`、`persistence`、`query`、`history`）。
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
 
@@ -12,23 +12,35 @@
 
 - **`session_projcache` 启动期全量 `loadAll()`**：启动时将所有会话的 JSON checkpoint 文件一次性读入 V8 `Map`，启动耗时与 V8 堆内存随会话数量线性膨胀（`O(N)`）。
 - **主线程目录扫描与 Zstd 解压**：在 Node.js 事件循环中遍历海量会话目录、解压多帧 `.jsonl.zstd` 日志会阻塞实时交互。
-- **无界 V8 冷会话缓存与 JS 检索建索**：大量解析后的会话对象驻留 V8 堆会加剧 GC 停顿。
+- **无界 V8 冷会话缓存、万级会话列表 `Map` 与 JS 检索建索**：大量解析后的会话对象驻留 V8 堆会推高 RSS 并加剧 GC 停顿。
+- **打开大体积冷会话时的整日志解压**：缺少反向窗口分页读取与冷会话元数据 RPC 快速路径会导致 UI 卡顿。
 
-`dsh-rust-optimize` 将上述热点全部下沉到编译型 Rust N-API v3 原生模块（`dsh-rust-optimize-native`），使用有界 Tokio / Rayon 线程池、堆外 Zstandard 压缩缓存和内置 SQLite FTS5，并通过**契约签名校验**确保在缺少或禁用原生 `.node` 二进制时无缝降级至纯 Node.js 惰性实现。
+`dsh-rust-optimize`（v0.3.0）将上述热点全部下沉到编译型 Rust N-API v3 原生模块（`dsh-rust-optimize-native`），并提供 4 个即插即用的 Cordis 插件导出，配合有界 Tokio / Rayon 线程池、堆外 Zstandard 压缩缓存与内置 SQLite FTS5，并通过**契约签名校验**确保在缺少或禁用原生 `.node` 二进制时无缝降级至纯 Node.js 实现。
 
 ---
 
-## 核心能力
+## 插件导出与核心能力
+
+### 4 个即插即用 Cordis 插件
+
+| 导出路径 | 服务 / 职责 | 核心优化 |
+| --- | --- | --- |
+| `dsh-rust-optimize/projcache` | `sessionProjectionCache` | 极小有界 V8 热 LRU + 堆外 Rust Zstd LRU + SQLite 持久缓存，按需点查，100% 兼容上游 `<storageRoot>/session_projcache/sessions/<id>.json`（`v3`..`v7`）单文件格式。 |
+| `dsh-rust-optimize/persistence` | `sessionPersistence` | 增量 SQLite 会话列表索引包装层（兼容 `session-index.next.sqlite`），通过 Rust `NativeSessionIndexStore` 脱离事件循环完成语料扫描、差异比对与目录过滤，彻底消除万级会话常驻 V8 `Map`。 |
+| `dsh-rust-optimize/query` | `sessionQuery` | 行过滤会话检索引擎，内置脱离事件循环的 Rust SQLite FTS5（`unicode61`）全文检索、并行 JSONL/Zstd 文本抽取及有界堆外 Zstd `NativeColdCache`。 |
+| `dsh-rust-optimize/history` | `sessionController` / 冷 RPC | 反向窗口分页读取（`FrameIndex` + `nativeReadWindowFrames`）、与 `persistence` 共享同一引用计数 `NativeSessionIndexStore` 的 Zstd 帧跨度存储、可选 `session/list` 投影裁剪以及冷会话元数据 RPC 快速路径（`skills/list`、`commands/list`、`goals/get`、`mnemon/*`、`forgePanel/follow`）。 |
+
+### 底层原生加速接口（`dsh-rust-optimize/native`）
 
 | 模块 | 导出接口 | 功能说明 |
 | --- | --- | --- |
-| **惰性投影缓存** | `dsh-rust-optimize/projcache`<br>`NativeProjCacheStore` | 即插即用的 Cordis `sessionProjectionCache` 服务：极小有界 V8 热 LRU + 堆外 Rust Zstd LRU + SQLite 持久缓存，按需点查，100% 兼容上游 `<storageRoot>/session_projcache/sessions/<id>.json`（`v3`..`v7`）单文件格式。 |
-| **SQLite 会话索引存储** | `createNativeSessionIndexStore`<br>`NativeSessionIndexStore` | 脱离事件循环执行的 `session-index.next.sqlite` 兼容存储：并行语料差异比对（`diffCorpusAsync`）、单字符串过滤目录查询（`catalogRowsJsonAsync`）与原子增量/全量更新，彻底消除万级会话常驻 V8 `Map` 堆占用。 |
+| **SQLite 会话索引与帧跨度存储** | `createNativeSessionIndexStore`<br>`NativeSessionIndexStore` | 脱离事件循环执行的 `session-index.next.sqlite` 兼容存储，在同一引用计数 SQLite 连接上统一承载 `rows`、`files`、`frames` 与 `frame_meta` 表，供 `persistence` 与 `history`（`FrameIndex`）共享。 |
 | **并行语料扫描** | `nativeScanCorpus` | 在自适应有界 Rayon 线程池（默认 `(cpus / 2).clamp(1, 4)`，可通过 `DSH_RUST_OPTIMIZE_THREADS` 在 `1..=16` 内覆盖）中并行遍历会话目录与文件元数据，不阻塞事件循环。 |
 | **Zstd 多帧索引与解码** | `nativeScanZstdFrameSpans`<br>`nativeDecodeZstdFrames`<br>`nativeReadZstdJsonlArray` | 并行扫描 Zstd 帧边界、校验连续 `seq`、批量解压帧区间或整份 `.jsonl.zstd` 日志。 |
 | **反向历史窗口分页** | `nativeReadWindowFrames` | 反向流式解压 Zstd 帧并内置精确的 `ReversePageTracker` 早停规则，返回单个按时间顺序拼接的 JSON 数组字符串。 |
 | **堆外冷会话缓存** | `createNativeColdCache` | 按字节预算严格限制的堆外 Zstd 压缩 LRU 缓存（按 `(sessionId, revision)` 索引），对 V8 GC 完全透明。 |
 | **SQLite FTS5 检索引擎** | `createNativeSessionSearchEngine` | 脱离事件循环执行的内置 `rusqlite` FTS5（`unicode61`）检索与并行 JSONL/Zstd 文本抽取，完全兼容上游 DSH Schema v8。 |
+| **惰性投影缓存存储** | `createNativeProjCacheStore` | 原生 Zstd 压缩 SQLite + 堆外有界 LRU 存储，支持可选原子 JSON 镜像落盘。 |
 | **Linux glibc 内存回收** | `nativeTrimAllocator` | Linux glibc 平台安全调用 `malloc_trim(0)` 将闲置堆顶内存归还操作系统；其他平台或禁用原生模块时返回 `false`。 |
 
 ---
@@ -45,13 +57,13 @@
 
 ## 架构与契约安全降级
 
-加载原生模块前，`src/native.ts` 会校验所有必需导出符号及精确契约签名：
+加载原生模块前，`src/native.ts` 会校验所有必需导出符号及精确 v3 契约签名：
 
 ```text
-dsh-rust-optimize-native:v2:corpus|frames|window|cold-cache|search|projcache|session-index|trim
+dsh-rust-optimize-native:v3:corpus|frames|window|cold-cache|search|projcache|session-index|frame-store|trim
 ```
 
-当 `.node` 文件缺失、版本过期或签名不匹配，或设置了 `DSH_RUST_OPTIMIZE_DISABLE_NATIVE=1` / `DSH_SESSION_OPTIMIZE_DISABLE_NATIVE=1` 时，加载器自动回退至纯 Node.js 惰性单文件读写路径（绝不触发 `loadAll()`）。
+当 `.node` 文件缺失、版本过期或签名不匹配，或设置了 `DSH_RUST_OPTIMIZE_DISABLE_NATIVE=1` / `DSH_SESSION_OPTIMIZE_DISABLE_NATIVE=1` 时，加载器自动回退至纯 Node.js 实现（`node:sqlite` + 惰性单文件读写，绝不触发 `loadAll()`）。
 
 原生模块查找顺序：
 1. `DSH_RUST_OPTIMIZE_NATIVE_PATH`（显式指定路径，设置时优先）
@@ -82,13 +94,13 @@ dsh-rust-optimize-native:v2:corpus|frames|window|cold-cache|search|projcache|ses
 ```bash
 pnpm install
 pnpm run build:native   # 跨平台编译 native/dsh_rust_optimize_native.node (Linux/macOS/Windows)
-pnpm run build          # 编译 TypeScript -> lib/
+pnpm run build          # 生成类型声明 (tsc) + 打包 ESM 入口 (tsdown) -> lib/
 pnpm test               # 运行 Vitest 测试（含 Native 与纯 Node 双模式一致性测试）
 ```
 
 ### 作为 DSH 插件接入
 
-本包内置 [`cordis.patch.yml`](./cordis.patch.yml)，可直接将默认的 `session-projection-cache` 替换为 `dsh-rust-optimize/projcache`：
+本包内置 [`cordis.patch.yml`](./cordis.patch.yml)（将默认 `session-projection-cache` 替换为 `dsh-rust-optimize/projcache`），同时提供 `./persistence`、`./query`、`./history` 三个独立 Cordis 插件入口：
 
 ```yaml
 - id: session-projection-cache
@@ -101,7 +113,7 @@ pnpm test               # 运行 Vitest 测试（含 Native 与纯 Node 双模�
         writeIntervalMs: 5000
 ```
 
-主要配置项：
+`dsh-rust-optimize/projcache` 主要配置项：
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
