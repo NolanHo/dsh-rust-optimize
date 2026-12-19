@@ -214,7 +214,8 @@ export async function fetchPrebuilt(options = {}) {
     }
 
     mkdirSync(nativeDir, { recursive: true });
-    const tmpPath = join(nativeDir, `.${asset}.${process.pid}.tmp`);
+    // Keep the `.node` suffix so `require()` dispatches to `dlopen()` during load verification.
+    const tmpPath = join(nativeDir, `.${process.pid}.${asset}`);
     try {
       writeFileSync(tmpPath, bytes, { mode: 0o755 });
       if (options.verifyLoad !== false && options.platform === undefined && options.arch === undefined) {
