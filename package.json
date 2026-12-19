@@ -1,6 +1,6 @@
 {
   "name": "dsh-rust-optimize",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "High-performance Rust N-API acceleration engine and drop-in lazy projection cache for DeepSeek Harness (DSH)",
   "license": "Apache-2.0",
   "type": "module",
@@ -32,6 +32,7 @@
     "src",
     "cordis.patch.yml",
     "scripts/build-native.mjs",
+    "scripts/fetch-prebuilt.mjs",
     "README.md",
     "README_ZH.md",
     "LICENSE"
@@ -39,6 +40,8 @@
   "scripts": {
     "build": "rm -rf lib && tsc -p tsconfig.build.json",
     "build:native": "node scripts/build-native.mjs",
+    "fetch:native": "node scripts/fetch-prebuilt.mjs",
+    "postinstall": "node scripts/fetch-prebuilt.mjs",
     "prepare": "pnpm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -76,6 +79,6 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/omdsh-dev/dsh-rust-optimize.git"
+    "url": "https://github.com/NolanHo/dsh-rust-optimize.git"
   }
 }

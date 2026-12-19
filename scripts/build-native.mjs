@@ -22,6 +22,11 @@ const targetTriple =
   targetFlagIdx >= 0 && typeof args[targetFlagIdx + 1] === "string"
     ? args[targetFlagIdx + 1]
     : undefined;
+const outFlagIdx = args.indexOf("--out");
+const explicitOut =
+  outFlagIdx >= 0 && typeof args[outFlagIdx + 1] === "string"
+    ? args[outFlagIdx + 1]
+    : undefined;
 
 const cargoArgs = ["build"];
 if (!debugMode) cargoArgs.push("--release");
@@ -63,6 +68,11 @@ if (!existsSync(srcPath)) {
   throw new Error(`Expected compiled native library at ${srcPath}, but file was not found`);
 }
 
-const dstPath = join(nativeDir, "dsh_rust_optimize_native.node");
+const dstPath =
+  explicitOut !== undefined
+    ? isAbsolute(explicitOut)
+      ? explicitOut
+      : resolve(pkgRoot, explicitOut)
+    : join(nativeDir, "dsh_rust_optimize_native.node");
 copyFileSync(srcPath, dstPath);
 console.log(`Built native addon: ${dstPath}`);

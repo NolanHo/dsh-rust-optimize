@@ -62,11 +62,20 @@ dsh-rust-optimize-native:v2:corpus|frames|window|cold-cache|search|projcache|ses
 
 ## 安装与构建
 
-### 环境要求
+### 预编译二进制（无需安装 Rust 工具链）
+
+每个 GitHub Release 标签（`v*`）都会自动构建并发布 5 个平台的预编译 `.node` 二进制及 `SHA256SUMS.txt`：
+- `linux-x64`（glibc）、`linux-arm64`（glibc）
+- `darwin-arm64`、`darwin-x64`
+- `win32-x64`
+
+执行安装（`postinstall`）或手动运行 `pnpm run fetch:native` 时，[`scripts/fetch-prebuilt.mjs`](./scripts/fetch-prebuilt.mjs) 会自动下载匹配平台的 `dsh_rust_optimize.<platform>-<arch>.node`，校验 SHA-256 与 N-API 契约签名后落盘；若离线、位于 Linux musl 或暂不支持的架构，则以退出码 0 安全跳过并保持纯 Node.js 惰性回退。可设置 `DSH_RUST_OPTIMIZE_SKIP_DOWNLOAD=1` 禁用下载，或通过 `DSH_RUST_OPTIMIZE_RELEASE_BASE_URL` 指定自定义镜像地址。
+
+### 环境要求（仅本地源码编译需要 Rust）
 
 - **Node.js** `>= 22`（推荐 Node 24 LTS）
 - **pnpm** `>= 10`
-- **Rust 工具链**（stable `cargo` / `rustc` 与 `clippy`）
+- **Rust 工具链**（stable `cargo` / `rustc` 与 `clippy`，仅在本地执行 `pnpm run build:native` 时需要）
 
 ### 从源码构建
 
@@ -83,10 +92,13 @@ pnpm test               # 运行 Vitest 测试（含 Native 与纯 Node 双模�
 
 ```yaml
 - id: session-projection-cache
-  name: "dsh-rust-optimize/projcache"
-  config:
-    writeEveryEvents: 200
-    writeIntervalMs: 5000
+  disabled: true
+- insert:
+    - id: session-projection-cache-rust
+      name: "dsh-rust-optimize/projcache"
+      config:
+        writeEveryEvents: 200
+        writeIntervalMs: 5000
 ```
 
 主要配置项：

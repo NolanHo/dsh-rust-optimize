@@ -1,0 +1,123 @@
+name: Release Prebuilt Native Addons
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: dsh_rust_optimize.linux-x64.node
+            run_tests: true
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: dsh_rust_optimize.linux-arm64.node
+            run_tests: true
+          - name: darwin-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            asset: dsh_rust_optimize.darwin-arm64.node
+            run_tests: true
+          - name: darwin-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+            asset: dsh_rust_optimize.darwin-x64.node
+            run_tests: false
+          - name: win32-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: dsh_rust_optimize.win32-x64.node
+            run_tests: true
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+          key: release-${{ matrix.name }}
+
+      - name: Install dependencies (skip prebuilt download)
+        env:
+          DSH_RUST_OPTIMIZE_SKIP_DOWNLOAD: "1"
+        run: pnpm install --frozen-lockfile
+
+      - name: Build native N-API addon (${{ matrix.asset }})
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: node scripts/build-native.mjs --target ${{ matrix.target }} --out native/${{ matrix.asset }}
+
+      - name: Build TypeScript & verify native addon
+        if: ${{ matrix.run_tests }}
+        run: |
+          pnpm run build
+          pnpm test
+
+      - name: Upload prebuilt binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-${{ matrix.name }}
+          path: native/${{ matrix.asset }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all prebuilt binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: prebuilt-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum dsh_rust_optimize.*.node > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "dsh-rust-optimize $RELEASE_TAG" \
+              --generate-notes
+          fi

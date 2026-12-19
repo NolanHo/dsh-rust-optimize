@@ -84,11 +84,20 @@ Addon resolution order:
 
 ## Installation & Build
 
-### Prerequisites
+### Prebuilt Binaries (Zero Rust Toolchain Required)
+
+Each tagged GitHub Release (`v*`) publishes SHA-256-verified prebuilt `.node` binaries for 5 targets:
+- `linux-x64` (glibc), `linux-arm64` (glibc)
+- `darwin-arm64`, `darwin-x64`
+- `win32-x64`
+
+On `postinstall` (or via `pnpm run fetch:native`), [`scripts/fetch-prebuilt.mjs`](./scripts/fetch-prebuilt.mjs) automatically downloads the matching `dsh_rust_optimize.<platform>-<arch>.node`, verifies its digest against `SHA256SUMS.txt`, and verifies the N-API contract signature. If offline, on Linux musl, or on an unsupported architecture, it exits 0 cleanly and falls back to pure Node.js. Set `DSH_RUST_OPTIMIZE_SKIP_DOWNLOAD=1` to skip prebuilt downloads (or `DSH_RUST_OPTIMIZE_RELEASE_BASE_URL` for a custom mirror).
+
+### Prerequisites (Source Build Only)
 
 - **Node.js** `>= 22` (Node 24 LTS recommended)
 - **pnpm** `>= 10`
-- **Rust toolchain** (`cargo` / `rustc` stable + `clippy`) for building the native `.node` addon
+- **Rust toolchain** (`cargo` / `rustc` stable + `clippy`) only if compiling locally with `pnpm run build:native`
 
 ### Build from Source
 
@@ -105,10 +114,13 @@ pnpm test               # runs Vitest suite (native + fallback parity)
 
 ```yaml
 - id: session-projection-cache
-  name: "dsh-rust-optimize/projcache"
-  config:
-    writeEveryEvents: 200
-    writeIntervalMs: 5000
+  disabled: true
+- insert:
+    - id: session-projection-cache-rust
+      name: "dsh-rust-optimize/projcache"
+      config:
+        writeEveryEvents: 200
+        writeIntervalMs: 5000
 ```
 
 Configuration options for `dsh-rust-optimize/projcache`:

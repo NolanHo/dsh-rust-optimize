@@ -33,6 +33,8 @@ jobs:
           workspaces: native -> target
 
       - name: Install dependencies
+        env:
+          DSH_RUST_OPTIMIZE_SKIP_DOWNLOAD: "1"
         run: pnpm install --frozen-lockfile
 
       - name: Rust clippy & unit tests
