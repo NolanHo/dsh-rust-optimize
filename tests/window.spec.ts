@@ -17,8 +17,17 @@ import { stateFor } from "../src/store.ts";
 import { HistoryWindow, paginateSuffix } from "../src/window.ts";
 
 const roots: string[] = [];
+const disposables: Array<{ dispose(): void }> = [];
+
+function track<T extends { dispose(): void }>(resource: T): T {
+  disposables.push(resource);
+  return resource;
+}
 
 afterEach(async () => {
+  for (const resource of disposables.splice(0).reverse()) {
+    resource.dispose();
+  }
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
@@ -240,17 +249,19 @@ describe("HistoryWindow", () => {
     const bytes = await readFile(file.logPath);
     const info = await stat(file.logPath);
     const indexPath = join(file.root, "index.sqlite");
-    await new FrameIndex(indexPath).build(
+    await track(new FrameIndex(indexPath)).build(
       SessionId("session-test"),
       4,
       bytes,
       info.size,
       info.mtimeMs,
     );
-    const window = new HistoryWindow(fakeContext(file, [], { cachedAsOfSeq: file.lastSeq }), {
-      cacheRoot: file.cacheRoot,
-      indexPath,
-    });
+    const window = track(
+      new HistoryWindow(fakeContext(file, [], { cachedAsOfSeq: file.lastSeq }), {
+        cacheRoot: file.cacheRoot,
+        indexPath,
+      }),
+    );
     const opening = await window.open(
       {
         sessionId: SessionId("session-test"),
@@ -324,7 +335,7 @@ describe("HistoryWindow", () => {
     const bytes = await readFile(file.logPath);
     const info1 = await stat(file.logPath);
     const indexPath = join(file.root, "index.sqlite");
-    const frameIndex = new FrameIndex(indexPath);
+    const frameIndex = track(new FrameIndex(indexPath));
     await frameIndex.build(SessionId("session-test"), 4, bytes, info1.size, info1.mtimeMs);
 
     // Append one new turn (4 events) in a new Zstandard frame.
@@ -774,7 +785,13 @@ describe("HistoryWindow", () => {
     const indexPath = join(root, "index.sqlite");
     const rawBytes = await readFile(logPath);
     const info = await stat(logPath);
-    await new FrameIndex(indexPath).build(SessionId(id), 4, rawBytes, info.size, info.mtimeMs);
+    await track(new FrameIndex(indexPath)).build(
+      SessionId(id),
+      4,
+      rawBytes,
+      info.size,
+      info.mtimeMs,
+    );
 
     const indexedEvents: SessionEvent[] = [];
     indexedEvents.length = multiFixture.lastSeq + 1;
@@ -785,10 +802,12 @@ describe("HistoryWindow", () => {
     // Verify BOTH indexed (with direct beforeSeq seek) AND unindexed (reverse tail chunks)
     // walk backwards page-by-page from end to beginning and match upstream `paginate()` bit-for-bit.
     for (const mode of ["indexed", "unindexed"] as const) {
-      const win = new HistoryWindow(fakeContext(multiFixture, []), {
-        indexPath: mode === "indexed" ? indexPath : undefined,
-        buildFramesOnOpen: false,
-      });
+      const win = track(
+        new HistoryWindow(fakeContext(multiFixture, []), {
+          indexPath: mode === "indexed" ? indexPath : undefined,
+          buildFramesOnOpen: false,
+        }),
+      );
       let beforeSeq: number | undefined;
       let pages = 0;
       for (;;) {
@@ -830,10 +849,12 @@ describe("HistoryWindow", () => {
     }
 
     // Verify `throughSeq` cut and `beforeSeq: 0` empty-page edge cases match upstream cursor semantics.
-    const indexedWin = new HistoryWindow(fakeContext(multiFixture, []), {
-      indexPath,
-      buildFramesOnOpen: false,
-    });
+    const indexedWin = track(
+      new HistoryWindow(fakeContext(multiFixture, []), {
+        indexPath,
+        buildFramesOnOpen: false,
+      }),
+    );
     const zeroPage = await indexedWin.page(
       {
         sessionId: SessionId(id),
@@ -872,7 +893,7 @@ describe("HistoryWindow", () => {
     const bytes = await readFile(file.logPath);
     const info1 = await stat(file.logPath);
     const indexPath = join(file.root, "lru.sqlite");
-    const frameIndex = new FrameIndex(indexPath);
+    const frameIndex = track(new FrameIndex(indexPath));
     await frameIndex.build(SessionId("session-test"), 4, bytes, info1.size, info1.mtimeMs);
 
     const first = frameIndex.lookup(SessionId("session-test"), 4, info1.size, info1.mtimeMs);
