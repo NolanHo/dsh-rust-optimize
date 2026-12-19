@@ -31,12 +31,12 @@ jobs:
             asset: dsh_rust_optimize.linux-arm64.node
             run_tests: true
           - name: darwin-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             asset: dsh_rust_optimize.darwin-arm64.node
             run_tests: true
           - name: darwin-x64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             asset: dsh_rust_optimize.darwin-x64.node
             run_tests: false

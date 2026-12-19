@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * Optional prebuilt N-API binary downloader for `dsh-rust-optimize`.
  *
