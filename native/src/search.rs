@@ -489,10 +489,7 @@ fn header_matches_expected(header_val: &JsonValue, expected: &NativeHeaderInput)
         return false;
     }
     let preset = header_val.get("agentPreset").and_then(JsonValue::as_str);
-    if preset != expected.agent_preset.as_deref() {
-        return false;
-    }
-    true
+    preset == expected.agent_preset.as_deref()
 }
 
 struct PendingToolCall {
