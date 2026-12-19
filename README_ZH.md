@@ -1,0 +1,123 @@
+# dsh-rust-optimize
+
+面向 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 的高性能 **Rust N-API v3** 加速引擎与即插即用**惰性投影缓存（Lazy Projection Cache）**插件。
+
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](./LICENSE)
+
+[English Documentation](./README.md)
+
+## 解决什么问题？
+
+在大规模 DeepSeek Harness 部署（上万个持久化会话、数十 MB 压缩日志）中，纯 JavaScript / V8 路径容易带来明显的启动内存峰值与主线程阻塞：
+
+- **`session_projcache` 启动期全量 `loadAll()`**：启动时将所有会话的 JSON checkpoint 文件一次性读入 V8 `Map`，启动耗时与 V8 堆内存随会话数量线性膨胀（`O(N)`）。
+- **主线程目录扫描与 Zstd 解压**：在 Node.js 事件循环中遍历海量会话目录、解压多帧 `.jsonl.zstd` 日志会阻塞实时交互。
+- **无界 V8 冷会话缓存与 JS 检索建索**：大量解析后的会话对象驻留 V8 堆会加剧 GC 停顿。
+
+`dsh-rust-optimize` 将上述热点全部下沉到编译型 Rust N-API v3 原生模块（`dsh-rust-optimize-native`），使用有界 Tokio / Rayon 线程池、堆外 Zstandard 压缩缓存和内置 SQLite FTS5，并通过**契约签名校验**确保在缺少或禁用原生 `.node` 二进制时无缝降级至纯 Node.js 惰性实现。
+
+---
+
+## 核心能力
+
+| 模块 | 导出接口 | 功能说明 |
+| --- | --- | --- |
+| **惰性投影缓存** | `dsh-rust-optimize/projcache`<br>`NativeProjCacheStore` | 即插即用的 Cordis `sessionProjectionCache` 服务：极小有界 V8 热 LRU + 堆外 Rust Zstd LRU + SQLite 持久缓存，按需点查，100% 兼容上游 `<storageRoot>/session_projcache/sessions/<id>.json`（`v3`..`v7`）单文件格式。 |
+| **并行语料扫描** | `nativeScanCorpus` | 在有界 Rayon 线程池（`2..=8` 线程）中并行遍历会话目录与文件元数据，不阻塞事件循环。 |
+| **Zstd 多帧索引与解码** | `nativeScanZstdFrameSpans`<br>`nativeDecodeZstdFrames`<br>`nativeReadZstdJsonlArray` | 并行扫描 Zstd 帧边界、校验连续 `seq`、批量解压帧区间或整份 `.jsonl.zstd` 日志。 |
+| **反向历史窗口分页** | `nativeReadWindowFrames` | 反向流式解压 Zstd 帧并内置精确的 `ReversePageTracker` 早停规则，返回单个按时间顺序拼接的 JSON 数组字符串。 |
+| **堆外冷会话缓存** | `createNativeColdCache` | 按字节预算严格限制的堆外 Zstd 压缩 LRU 缓存（按 `(sessionId, revision)` 索引），对 V8 GC 完全透明。 |
+| **SQLite FTS5 检索引擎** | `createNativeSessionSearchEngine` | 脱离事件循环执行的内置 `rusqlite` FTS5（`unicode61`）检索与并行 JSONL/Zstd 文本抽取，完全兼容上游 DSH Schema v8。 |
+
+---
+
+## 架构与契约安全降级
+
+加载原生模块前，`src/native.ts` 会校验所有必需导出符号及精确契约签名：
+
+```text
+dsh-rust-optimize-native:v1:corpus|frames|window|cold-cache|search|projcache
+```
+
+当 `.node` 文件缺失、版本过期或签名不匹配，或设置了 `DSH_RUST_OPTIMIZE_DISABLE_NATIVE=1` / `DSH_SESSION_OPTIMIZE_DISABLE_NATIVE=1` 时，加载器自动回退至纯 Node.js 惰性单文件读写路径（绝不触发 `loadAll()`）。
+
+原生模块查找顺序：
+1. `DSH_RUST_OPTIMIZE_NATIVE_PATH`（显式指定路径，设置时优先）
+2. `<packageRoot>/native/dsh_rust_optimize_native.node`
+3. `<packageRoot>/native/dsh_rust_optimize.<platform>-<arch>.node`
+
+---
+
+## 安装与构建
+
+### 环境要求
+
+- **Node.js** `>= 22`（推荐 Node 24 LTS）
+- **pnpm** `>= 10`
+- **Rust 工具链**（stable `cargo` / `rustc` 与 `clippy`）
+
+### 从源码构建
+
+```bash
+pnpm install
+pnpm run build:native   # 跨平台编译 native/dsh_rust_optimize_native.node (Linux/macOS/Windows)
+pnpm run build          # 编译 TypeScript -> lib/
+pnpm test               # 运行 Vitest 测试（含 Native 与纯 Node 双模式一致性测试）
+```
+
+### 作为 DSH 插件接入
+
+本包内置 [`cordis.patch.yml`](./cordis.patch.yml)，可直接将默认的 `session-projection-cache` 替换为 `dsh-rust-optimize/projcache`：
+
+```yaml
+- id: session-projection-cache
+  name: "dsh-rust-optimize/projcache"
+  config:
+    writeEveryEvents: 200
+    writeIntervalMs: 5000
+```
+
+主要配置项：
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `writeEveryEvents` | `200` | 触发写回的脏事件计数阈值 |
+| `writeIntervalMs` | `5000` | 脏状态最长延迟写回间隔（毫秒） |
+| `storageRoot` | `$DSH_HOME/storages` 或 `~/.dsh/storages` | 存放 `session_projcache/sessions/` 的存储根目录 |
+| `cacheDbPath` | `<storageRoot>/session_projcache.rust.sqlite` | SQLite 缓存库路径（支持 `:memory:`） |
+| `hotCacheSize` | `64` | V8 热 LRU 最多保留的反序列化记录条数 |
+| `offHeapMaxBytes` | `33554432`（32 MiB） | Rust 堆外 Zstd LRU 字节预算上限 |
+| `mirrorJsonFiles` | `true` | 是否同步原子写入上游兼容的 `<id>.json` 文件 |
+
+---
+
+## 基准测试（2,000 个 `session_projcache` 文件对比）
+
+测试环境：Linux x86_64，Node.js v24，release 构建；合成 2,000 个约 48.5 KiB 的 v7 JSON checkpoint 文件（总计约 95 MiB）：
+
+| 指标 | 惰性 `NativeProjCacheStore` | 全量 `loadAll()` 基线 | 收益 |
+| --- | --- | --- | --- |
+| **启动 / 打开耗时** | **2.52 ms** | 176.84 ms | **提速 70×**（`O(1)` vs `O(N)`） |
+| **启动期 V8 堆增量** | **~0 MiB** | +98.9 MiB（RSS +189.4 MiB） | **消除启动内存尖峰** |
+| **冷点查（读盘 → Zstd → SQLite）** | **0.179 ms / 次** | — | `< 0.2 ms` 按需加载 |
+| **堆外 Rust LRU 命中** | **0.015 ms / 次** | — | 15 µs，零磁盘读取 |
+| **重启后 SQLite Zstd 命中** | **0.017 ms / 次** | — | 17 µs，零 JSON 读盘 |
+| **50 条记录堆外占用（原始 ~2.4 MB）** | **16 KB**（Zstd 压缩） | ~2.4 MB 原始 JSON | **压缩率约 150×** |
+
+---
+
+## 质量保障与测试
+
+- **严格 Rust 静态检查**：禁用 `unwrap()`、`expect()`、未注释 `unsafe`、`dbg!()`、`todo!()`、`unimplemented!()`。
+- **三端双模式 CI**：覆盖 Linux / macOS / Windows，验证 Rust `clippy` + 单元测试、Native 模式、纯 Node 降级模式与缺失 `.node` 降级模式。
+
+```bash
+cd native && cargo clippy --all-targets -- -D warnings && cargo test
+cd .. && pnpm run build && pnpm run typecheck
+pnpm test
+DSH_RUST_OPTIMIZE_DISABLE_NATIVE=1 pnpm test
+```
+
+## 许可证
+
+[Apache-2.0](./LICENSE)

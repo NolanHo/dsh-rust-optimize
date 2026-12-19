@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native -> target
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Rust clippy & unit tests
+        working-directory: native
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Build native N-API addon
+        run: pnpm run build:native
+
+      - name: Build & typecheck TypeScript
+        run: |
+          pnpm run build
+          pnpm run typecheck
+
+      - name: Test (native Rust mode)
+        run: pnpm test
+
+      - name: Test (pure-Node fallback mode)
+        env:
+          DSH_RUST_OPTIMIZE_DISABLE_NATIVE: "1"
+        run: pnpm test
+
+      - name: Test (missing .node graceful fallback)
+        env:
+          DSH_RUST_OPTIMIZE_NATIVE_PATH: /nonexistent/dsh_rust_optimize_missing.node
+        run: pnpm test
+
+      - name: Verify npm pack manifest
+        run: pnpm pack --dry-run

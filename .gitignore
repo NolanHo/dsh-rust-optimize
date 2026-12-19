@@ -1,0 +1,7 @@
+node_modules/
+lib/
+native/target/
+*.node
+*.log
+.DS_Store
+coverage/
