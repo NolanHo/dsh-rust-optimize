@@ -7,6 +7,7 @@ import {
   EXPECTED_NATIVE_CONTRACT_SIGNATURE,
   createNativeColdCache,
   createNativeProjCacheStore,
+  createNativeSessionIndexStore,
   createNativeSessionSearchEngine,
   getNativeContractSignature,
   isMatchingNativeBinding,
@@ -16,6 +17,7 @@ import {
   nativeReadZstdJsonlArray,
   nativeScanCorpus,
   nativeScanZstdFrameSpans,
+  nativeTrimAllocator,
 } from "../src/native.ts";
 
 const OUTER_DISABLE_RUST = process.env.DSH_RUST_OPTIMIZE_DISABLE_NATIVE;
@@ -45,6 +47,7 @@ describe("Native N-API contract verification & gating", () => {
   it("validates exact contract signature and required exports, rejecting stale/missing/throwing candidates", () => {
     const valid = {
       nativeContractSignature: () => EXPECTED_NATIVE_CONTRACT_SIGNATURE,
+      trimAllocator: () => false,
       scanCorpusAsync: () => {},
       scanZstdFrameSpansAsync: () => {},
       decodeZstdFramesAsync: () => {},
@@ -53,6 +56,7 @@ describe("Native N-API contract verification & gating", () => {
       NativeColdCache: function NativeColdCache() {},
       NativeSessionSearchEngine: function NativeSessionSearchEngine() {},
       NativeProjCacheStore: function NativeProjCacheStore() {},
+      NativeSessionIndexStore: function NativeSessionIndexStore() {},
     };
 
     expect(isMatchingNativeBinding(valid)).toBe(true);
@@ -86,11 +90,23 @@ describe("Native N-API contract verification & gating", () => {
       }),
     ).toBe(false);
 
-    // Missing required export (e.g. older binary without NativeProjCacheStore)
+    // Missing required exports (e.g. older v1 binary without NativeSessionIndexStore / trimAllocator)
     expect(
       isMatchingNativeBinding({
         ...valid,
         NativeProjCacheStore: undefined,
+      }),
+    ).toBe(false);
+    expect(
+      isMatchingNativeBinding({
+        ...valid,
+        NativeSessionIndexStore: undefined,
+      }),
+    ).toBe(false);
+    expect(
+      isMatchingNativeBinding({
+        ...valid,
+        trimAllocator: undefined,
       }),
     ).toBe(false);
   });
@@ -100,6 +116,7 @@ describe("Native N-API contract verification & gating", () => {
     delete process.env.DSH_SESSION_OPTIMIZE_DISABLE_NATIVE;
     expect(isNativeLoaded()).toBe(false);
     expect(getNativeContractSignature()).toBeUndefined();
+    expect(nativeTrimAllocator()).toBe(false);
     expect(await nativeScanCorpus("/nonexistent")).toBeUndefined();
     expect(await nativeScanZstdFrameSpans(Buffer.alloc(0), 0, false)).toEqual({ used: false });
     expect(await nativeDecodeZstdFrames(Buffer.alloc(0), [])).toBeUndefined();
@@ -107,6 +124,7 @@ describe("Native N-API contract verification & gating", () => {
     expect(createNativeColdCache(1024)).toBeUndefined();
     expect(createNativeSessionSearchEngine()).toBeUndefined();
     expect(createNativeProjCacheStore("/tmp", ":memory:", 1024)).toBeUndefined();
+    expect(createNativeSessionIndexStore(":memory:")).toBeUndefined();
 
     delete process.env.DSH_RUST_OPTIMIZE_DISABLE_NATIVE;
     process.env.DSH_SESSION_OPTIMIZE_DISABLE_NATIVE = "1";

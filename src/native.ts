@@ -284,16 +284,57 @@ export interface NativeProjCacheStoreHandle {
   close(): void;
 }
 
+export interface NativeIndexRowWithIdentity {
+  readonly recordJson?: string | null;
+  readonly size: number;
+  readonly mtime: number;
+}
+
+export interface NativeCorpusDiff {
+  readonly walkedCount: number;
+  readonly exactMatch: boolean;
+  readonly changed: NativeCorpusEntry[];
+  readonly removed: string[];
+  readonly foundPendingIds: string[];
+}
+
+export interface NativeIndexUpsert {
+  readonly sessionId: string;
+  readonly recordJson?: string;
+  readonly size: number;
+  readonly mtime: number;
+}
+
+export interface NativeSessionIndexStoreHandle {
+  getRowAndIdentitySync(sessionId: string): NativeIndexRowWithIdentity | null;
+  cachedRowCountSync(): number;
+  diffCorpusAsync(
+    corpusRoot: string,
+    pendingIds?: readonly string[] | null,
+  ): Promise<NativeCorpusDiff>;
+  catalogRowsJsonAsync(includeSubagents: boolean): Promise<string>;
+  upsertSingleSync(
+    sessionId: string,
+    recordJson?: string | null,
+    size?: number | null,
+    mtime?: number | null,
+  ): void;
+  applyDeltaSync(upserts: readonly NativeIndexUpsert[], removed: readonly string[]): void;
+  replaceAllSync(entries: readonly NativeIndexUpsert[]): void;
+  close(): void;
+}
+
 /**
  * Contract signature that the compiled Rust N-API addon must return from
  * `nativeContractSignature()`. Any mismatch causes the loader to reject the
  * binary before any native call and fall back cleanly to the pure-JS path.
  */
 export const EXPECTED_NATIVE_CONTRACT_SIGNATURE =
-  "dsh-rust-optimize-native:v1:corpus|frames|window|cold-cache|search|projcache";
+  "dsh-rust-optimize-native:v2:corpus|frames|window|cold-cache|search|projcache|session-index|trim";
 
 interface NativeBinding {
   nativeContractSignature(): string;
+  trimAllocator(): boolean;
   scanCorpusAsync(root: string): Promise<NativeCorpusEntry[]>;
   scanZstdFrameSpansAsync(
     bytes: Buffer,
@@ -318,6 +359,7 @@ interface NativeBinding {
     cacheDbPath: string,
     offHeapMaxBytes: number,
   ) => NativeProjCacheStoreHandle;
+  NativeSessionIndexStore: new (indexPath: string) => NativeSessionIndexStoreHandle;
 }
 
 /**
@@ -336,6 +378,7 @@ export function isMatchingNativeBinding(candidate: unknown): candidate is Native
     return false;
   }
   return (
+    typeof loaded.trimAllocator === "function" &&
     typeof loaded.scanCorpusAsync === "function" &&
     typeof loaded.scanZstdFrameSpansAsync === "function" &&
     typeof loaded.decodeZstdFramesAsync === "function" &&
@@ -343,7 +386,8 @@ export function isMatchingNativeBinding(candidate: unknown): candidate is Native
     typeof loaded.readZstdJsonlArrayAsync === "function" &&
     typeof loaded.NativeColdCache === "function" &&
     typeof loaded.NativeSessionSearchEngine === "function" &&
-    typeof loaded.NativeProjCacheStore === "function"
+    typeof loaded.NativeProjCacheStore === "function" &&
+    typeof loaded.NativeSessionIndexStore === "function"
   );
 }
 
@@ -526,4 +570,28 @@ export function createNativeProjCacheStore(
   const binding = loadBinding();
   if (binding === undefined) return undefined;
   return new binding.NativeProjCacheStore(sessionsDir, cacheDbPath, offHeapMaxBytes);
+}
+
+/**
+ * Construct an off-event-loop SQLite-backed session index store (`session-index.next.sqlite`)
+ * when native is available.
+ * @param indexPath - path to SQLite index database (`:memory:` or file path).
+ * @returns store handle, or undefined when native is unavailable.
+ */
+export function createNativeSessionIndexStore(
+  indexPath: string,
+): NativeSessionIndexStoreHandle | undefined {
+  const binding = loadBinding();
+  if (binding === undefined) return undefined;
+  return new binding.NativeSessionIndexStore(indexPath);
+}
+
+/**
+ * Release unused glibc top-of-heap memory back to the OS on Linux (`malloc_trim(0)`).
+ * @returns true when memory was released to the OS; false on non-Linux/musl targets or when native is unavailable.
+ */
+export function nativeTrimAllocator(): boolean {
+  const binding = loadBinding();
+  if (binding === undefined) return false;
+  return binding.trimAllocator();
 }

@@ -92,6 +92,7 @@ dependencies = [
 name = "dsh-rust-optimize-native"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "napi",
  "napi-build",
  "napi-derive",

@@ -23,11 +23,23 @@
 | 模块 | 导出接口 | 功能说明 |
 | --- | --- | --- |
 | **惰性投影缓存** | `dsh-rust-optimize/projcache`<br>`NativeProjCacheStore` | 即插即用的 Cordis `sessionProjectionCache` 服务：极小有界 V8 热 LRU + 堆外 Rust Zstd LRU + SQLite 持久缓存，按需点查，100% 兼容上游 `<storageRoot>/session_projcache/sessions/<id>.json`（`v3`..`v7`）单文件格式。 |
-| **并行语料扫描** | `nativeScanCorpus` | 在有界 Rayon 线程池（`2..=8` 线程）中并行遍历会话目录与文件元数据，不阻塞事件循环。 |
+| **SQLite 会话索引存储** | `createNativeSessionIndexStore`<br>`NativeSessionIndexStore` | 脱离事件循环执行的 `session-index.next.sqlite` 兼容存储：并行语料差异比对（`diffCorpusAsync`）、单字符串过滤目录查询（`catalogRowsJsonAsync`）与原子增量/全量更新，彻底消除万级会话常驻 V8 `Map` 堆占用。 |
+| **并行语料扫描** | `nativeScanCorpus` | 在自适应有界 Rayon 线程池（默认 `(cpus / 2).clamp(1, 4)`，可通过 `DSH_RUST_OPTIMIZE_THREADS` 在 `1..=16` 内覆盖）中并行遍历会话目录与文件元数据，不阻塞事件循环。 |
 | **Zstd 多帧索引与解码** | `nativeScanZstdFrameSpans`<br>`nativeDecodeZstdFrames`<br>`nativeReadZstdJsonlArray` | 并行扫描 Zstd 帧边界、校验连续 `seq`、批量解压帧区间或整份 `.jsonl.zstd` 日志。 |
 | **反向历史窗口分页** | `nativeReadWindowFrames` | 反向流式解压 Zstd 帧并内置精确的 `ReversePageTracker` 早停规则，返回单个按时间顺序拼接的 JSON 数组字符串。 |
 | **堆外冷会话缓存** | `createNativeColdCache` | 按字节预算严格限制的堆外 Zstd 压缩 LRU 缓存（按 `(sessionId, revision)` 索引），对 V8 GC 完全透明。 |
 | **SQLite FTS5 检索引擎** | `createNativeSessionSearchEngine` | 脱离事件循环执行的内置 `rusqlite` FTS5（`unicode61`）检索与并行 JSONL/Zstd 文本抽取，完全兼容上游 DSH Schema v8。 |
+| **Linux glibc 内存回收** | `nativeTrimAllocator` | Linux glibc 平台安全调用 `malloc_trim(0)` 将闲置堆顶内存归还操作系统；其他平台或禁用原生模块时返回 `false`。 |
+
+---
+
+## 自适应线程池策略
+
+原生模块的线程池采用面向消费级设备友好的保守自适应上限，兼顾轻薄本交互流畅度与多核服务器内存开销：
+
+- **Tokio 运行时**：`worker_threads = (cpus / 2).clamp(1, 2)`（2 核为 1 线程，4–192 核上限 2 线程），`max_blocking_threads = cpus.clamp(2, 4)`（上限 4 线程）。
+- **Rayon 计算池**：默认 `(cpus / 2).clamp(1, 4)`（2 核为 1 线程、4 核笔记本为 2 线程以保留一半算力给 UI 与系统、8–192 核上限 4 线程）。
+- **手动覆盖**：可通过环境变量 `DSH_RUST_OPTIMIZE_THREADS=<n>` 显式指定 Rayon 线程数（自动限制在 `1..=16` 范围内）。
 
 ---
 
@@ -36,7 +48,7 @@
 加载原生模块前，`src/native.ts` 会校验所有必需导出符号及精确契约签名：
 
 ```text
-dsh-rust-optimize-native:v1:corpus|frames|window|cold-cache|search|projcache
+dsh-rust-optimize-native:v2:corpus|frames|window|cold-cache|search|projcache|session-index|trim
 ```
 
 当 `.node` 文件缺失、版本过期或签名不匹配，或设置了 `DSH_RUST_OPTIMIZE_DISABLE_NATIVE=1` / `DSH_SESSION_OPTIMIZE_DISABLE_NATIVE=1` 时，加载器自动回退至纯 Node.js 惰性单文件读写路径（绝不触发 `loadAll()`）。

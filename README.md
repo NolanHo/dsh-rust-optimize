@@ -21,11 +21,13 @@ On large DeepSeek Harness deployments (10,000+ persisted sessions and multi-mega
 | Module | Export | What it accelerates |
 | --- | --- | --- |
 | **Lazy Projection Cache** | `dsh-rust-optimize/projcache`<br>`NativeProjCacheStore` | Drop-in Cordis `sessionProjectionCache` service backed by on-demand Zstd-compressed SQLite + bounded off-heap Rust LRU + tiny bounded V8 hot LRU. 100% compatible with upstream `<storageRoot>/session_projcache/sessions/<id>.json` (`v3`..`v7`) per-record files. |
-| **Corpus Scanner** | `nativeScanCorpus` | Parallel directory walk across workspace/session trees on a bounded Rayon pool (`2..=8` threads). |
+| **SQLite Session Index Store** | `createNativeSessionIndexStore`<br>`NativeSessionIndexStore` | Off-event-loop SQLite store (`session-index.next.sqlite` compatible) with parallel corpus diffing, single-string filtered catalog JSON queries, and atomic delta/full updates—eliminating resident V8 `Map`s across 10k+ sessions. |
+| **Corpus Scanner** | `nativeScanCorpus` | Parallel directory walk across workspace/session trees on an adaptive Rayon pool (`(cpus / 2).clamp(1, 4)` by default; overridable via `DSH_RUST_OPTIMIZE_THREADS` in `1..=16`). |
 | **Zstd Frame Scanner & Decoder** | `nativeScanZstdFrameSpans`<br>`nativeDecodeZstdFrames`<br>`nativeReadZstdJsonlArray` | Parallel Zstandard multi-frame byte-range indexing, sequence-bound validation, and batch decompression off the event loop. |
 | **Reverse History Window Reader** | `nativeReadWindowFrames` | Streaming reverse Zstd frame decoder with exact `ReversePageTracker` stopping rules and single-string chronological JSON output. |
 | **Off-Heap Cold Cache** | `createNativeColdCache` | Byte-budgeted off-heap Zstandard-compressed LRU cache keyed by `(sessionId, revision)`, invisible to V8 GC. |
 | **SQLite FTS5 Search Engine** | `createNativeSessionSearchEngine` | Off-event-loop bundled `rusqlite` FTS5 (`unicode61`) search and parallel JSONL/Zstd document extraction matching upstream DSH schema v8. |
+| **Linux glibc Allocator Trim** | `nativeTrimAllocator` | Safe `malloc_trim(0)` wrapper on Linux glibc (`target_os = "linux"`, `target_env = "gnu"`) that releases unused top-of-heap memory back to the OS; returns `false` on all other platforms or when native is disabled. |
 
 ---
 
@@ -43,8 +45,8 @@ On large DeepSeek Harness deployments (10,000+ persisted sessions and multi-mega
                                         │ N-API v3 (fallback → pure Node.js)
                          ┌──────────────▼──────────────────────┐
                          │  dsh-rust-optimize-native (.node)   │
-                         │  • Tokio runtime (2..4 workers)     │
-                         │  • Rayon pool (2..8 threads)        │
+                         │  • Tokio runtime (1..2w, 2..4 blk)  │
+                         │  • Rayon pool (1..4 default, env)   │
                          │  • Off-heap Zstd LRU (32 MiB cap)   │
                          │  • Bundled SQLite (WAL + FTS5)      │
                          └──────────────┬──────────────────────┘
@@ -55,12 +57,20 @@ On large DeepSeek Harness deployments (10,000+ persisted sessions and multi-mega
                          └─────────────────────────────────────┘
 ```
 
+### Adaptive Thread Pool Sizing
+
+Thread pools scale conservatively so consumer laptops stay responsive while high-core servers avoid allocating excess thread arenas:
+
+- **Tokio runtime**: `worker_threads = (cpus / 2).clamp(1, 2)` (1 worker on 2-core machines, 2 workers on 4–192 cores) and `max_blocking_threads = cpus.clamp(2, 4)`.
+- **Rayon compute pool**: defaults to `(cpus / 2).clamp(1, 4)` (1 thread on 2-core, 2 threads on 4-core laptops leaving half the CPU free for UI/OS, max 4 threads on 8–192 core machines).
+- **Override**: set `DSH_RUST_OPTIMIZE_THREADS=<n>` to explicitly tune Rayon compute threads (clamped to `1..=16`).
+
 ### Contract-Signature Fallback Safety
 
 Before dispatching any native call, `src/native.ts` verifies that the loaded `.node` addon exposes every required symbol and returns the exact expected contract signature:
 
 ```text
-dsh-rust-optimize-native:v1:corpus|frames|window|cold-cache|search|projcache
+dsh-rust-optimize-native:v2:corpus|frames|window|cold-cache|search|projcache|session-index|trim
 ```
 
 If a `.node` binary is missing, stale, or mismatched—or if either `DSH_RUST_OPTIMIZE_DISABLE_NATIVE=1` or `DSH_SESSION_OPTIMIZE_DISABLE_NATIVE=1` is set—the loader rejects it cleanly and falls back to pure Node.js (lazy per-record reads, never calling `loadAll()`).
@@ -120,8 +130,10 @@ import {
   isNativeLoaded,
   getNativeContractSignature,
   nativeScanCorpus,
+  nativeTrimAllocator,
   createNativeColdCache,
   createNativeProjCacheStore,
+  createNativeSessionIndexStore,
   createNativeSessionSearchEngine,
 } from "dsh-rust-optimize/native";
 ```

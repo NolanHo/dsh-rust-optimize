@@ -20,6 +20,7 @@ use serde::Deserialize;
 mod cold_cache;
 mod projcache;
 mod search;
+mod session_index;
 mod window;
 
 pub use cold_cache::{
@@ -33,20 +34,26 @@ pub use search::{
     NativePersistedUpsert, NativeSearchDocInput, NativeSearchEventsInput, NativeSearchRow,
     NativeSearchSessionsInput, NativeSessionSearchEngine, NativeSqlParam, NativeTargetObservation,
 };
+pub use session_index::{
+    NativeCorpusDiff, NativeIndexRowWithIdentity, NativeIndexUpsert, NativeSessionIndexStore,
+};
 pub use window::{read_window_frames_async, WindowReadOptions, WindowReadResult};
 
 const ZSTD_MAGIC: u32 = 0xFD2F_B528;
-const MIN_POOL_THREADS: usize = 2;
-const MAX_POOL_THREADS: usize = 8;
-const MIN_TOKIO_WORKERS: usize = 2;
-const MAX_TOKIO_WORKERS: usize = 4;
-const MAX_TOKIO_BLOCKING: usize = 8;
+const MIN_TOKIO_WORKERS: usize = 1;
+const MAX_TOKIO_WORKERS: usize = 2;
+const MIN_TOKIO_BLOCKING: usize = 2;
+const MAX_TOKIO_BLOCKING: usize = 4;
+const MIN_POOL_THREADS: usize = 1;
+const DEFAULT_MAX_POOL_THREADS: usize = 4;
+const MIN_OVERRIDE_POOL_THREADS: usize = 1;
+const MAX_OVERRIDE_POOL_THREADS: usize = 16;
 
 /// Contract signature checked by the TypeScript loader before dispatching any
 /// native call. Bump whenever any N-API input/output struct or method changes
 /// so stale `.node` binaries fall back cleanly to the pure-TS implementation.
 pub const NATIVE_CONTRACT_SIGNATURE: &str =
-    "dsh-rust-optimize-native:v1:corpus|frames|window|cold-cache|search|projcache";
+    "dsh-rust-optimize-native:v2:corpus|frames|window|cold-cache|search|projcache|session-index|trim";
 
 /// Return the compiled addon's N-API contract signature.
 #[napi]
@@ -54,15 +61,48 @@ pub fn native_contract_signature() -> &'static str {
     NATIVE_CONTRACT_SIGNATURE
 }
 
+/// Release unused top-of-heap memory back to the OS on Linux glibc (`malloc_trim(0)`).
+/// Returns `true` when glibc released memory back to the OS, and `false` otherwise
+/// (including on non-Linux or musl targets).
+#[napi]
+pub fn trim_allocator() -> bool {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: glibc malloc_trim(0) is thread-safe and releases unused top-of-heap memory back to the OS.
+        unsafe { libc::malloc_trim(0) != 0 }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        false
+    }
+}
+
+#[inline]
+fn resolve_tokio_sizing(cpus: usize) -> (usize, usize) {
+    let workers = (cpus / 2).clamp(MIN_TOKIO_WORKERS, MAX_TOKIO_WORKERS);
+    let max_blocking = cpus.clamp(MIN_TOKIO_BLOCKING, MAX_TOKIO_BLOCKING);
+    (workers, max_blocking)
+}
+
+#[inline]
+fn resolve_rayon_threads(cpus: usize, env_override: Option<&str>) -> usize {
+    if let Some(raw) = env_override {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            return parsed.clamp(MIN_OVERRIDE_POOL_THREADS, MAX_OVERRIDE_POOL_THREADS);
+        }
+    }
+    (cpus / 2).clamp(MIN_POOL_THREADS, DEFAULT_MAX_POOL_THREADS)
+}
+
 #[napi_derive::module_init]
 fn init_bounded_tokio_runtime() {
-    let workers = std::thread::available_parallelism()
+    let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
-        .unwrap_or(4)
-        .clamp(MIN_TOKIO_WORKERS, MAX_TOKIO_WORKERS);
+        .unwrap_or(4);
+    let (workers, max_blocking) = resolve_tokio_sizing(cpus);
     if let Ok(rt) = napi::tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
-        .max_blocking_threads(MAX_TOKIO_BLOCKING)
+        .max_blocking_threads(max_blocking)
         .thread_name("dsh-ropt-rt")
         .enable_all()
         .build()
@@ -83,7 +123,8 @@ pub(crate) fn pool() -> napi::Result<&'static rayon::ThreadPool> {
         let cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let threads = cpus.clamp(MIN_POOL_THREADS, MAX_POOL_THREADS);
+        let env_override = std::env::var("DSH_RUST_OPTIMIZE_THREADS").ok();
+        let threads = resolve_rayon_threads(cpus, env_override.as_deref());
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .thread_name(|i| format!("dsh-ropt-ray-{i}"))
@@ -114,6 +155,7 @@ pub(crate) fn compress_zstd(input: &[u8], level: i32) -> Option<Vec<u8>> {
 }
 
 #[napi(object)]
+#[derive(Debug, Clone)]
 pub struct CorpusEntry {
     pub id: String,
     pub size: f64,
@@ -155,7 +197,7 @@ pub(crate) fn mtime_ms(meta: &fs::Metadata) -> Option<f64> {
     Some(dur.as_secs() as f64 * 1000.0 + f64::from(dur.subsec_nanos()) / 1_000_000.0)
 }
 
-fn scan_corpus_sync(root: &Path) -> Vec<CorpusEntry> {
+pub(crate) fn scan_corpus_sync(root: &Path) -> Vec<CorpusEntry> {
     let Ok(workspace_rd) = fs::read_dir(root) else {
         return Vec::new();
     };
@@ -442,5 +484,38 @@ pub async fn decode_zstd_frames_async(
     match decoded {
         Some(chunks) => Ok(chunks.into_iter().map(Buffer::from).collect()),
         None => Err(napi::Error::from_reason("zstd frame batch decode failed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_tokio_and_rayon_thread_sizing() {
+        assert_eq!(resolve_tokio_sizing(1), (1, 2));
+        assert_eq!(resolve_tokio_sizing(2), (1, 2));
+        assert_eq!(resolve_tokio_sizing(4), (2, 4));
+        assert_eq!(resolve_tokio_sizing(8), (2, 4));
+        assert_eq!(resolve_tokio_sizing(192), (2, 4));
+
+        assert_eq!(resolve_rayon_threads(1, None), 1);
+        assert_eq!(resolve_rayon_threads(2, None), 1);
+        assert_eq!(resolve_rayon_threads(4, None), 2);
+        assert_eq!(resolve_rayon_threads(8, None), 4);
+        assert_eq!(resolve_rayon_threads(192, None), 4);
+
+        // Env var override clamps to 1..=16 and ignores invalid strings
+        assert_eq!(resolve_rayon_threads(4, Some("0")), 1);
+        assert_eq!(resolve_rayon_threads(4, Some("6")), 6);
+        assert_eq!(resolve_rayon_threads(4, Some(" 12 ")), 12);
+        assert_eq!(resolve_rayon_threads(4, Some("64")), 16);
+        assert_eq!(resolve_rayon_threads(8, Some("not-a-number")), 4);
+        assert_eq!(resolve_rayon_threads(4, Some("")), 2);
+    }
+
+    #[test]
+    fn trim_allocator_is_safe_to_call() {
+        let _trimmed: bool = trim_allocator();
     }
 }

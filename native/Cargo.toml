@@ -2,7 +2,7 @@
 name = "dsh-rust-optimize-native"
 version = "0.1.0"
 edition = "2021"
-description = "Rust N-API v3 acceleration engine for DeepSeek Harness (parallel corpus scan, Zstd frames/windows, off-heap cold cache, FTS5 search, lazy Zstd SQLite projection cache)"
+description = "Rust N-API v3 acceleration engine for DeepSeek Harness (parallel corpus scan, Zstd frames/windows, off-heap cold cache, FTS5 search, lazy Zstd SQLite projection cache, SQLite session index, glibc allocator trim)"
 license = "Apache-2.0"
 
 [lib]
@@ -16,6 +16,9 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zstd-safe = { version = "7", default-features = false, features = ["std"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+libc = "0.2"
 
 [build-dependencies]
 napi-build = "2"
